@@ -9,7 +9,6 @@ import secrets
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Optional, Union
 from jose import jwt, JWTError
-from passlib.context import CryptContext
 from backend.app.core.config import settings
 
 import bcrypt

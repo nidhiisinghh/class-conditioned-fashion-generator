@@ -67,3 +67,6 @@ ml/data/
 *.tar.gz
 *.zip
 evaluation_results.json
+
+# ML Checkpoints (too large for GitHub)
+ml/checkpoints/

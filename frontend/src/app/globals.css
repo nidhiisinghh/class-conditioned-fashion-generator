@@ -1,0 +1,229 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  /* Vintage Luxury Light Palette: 65% Warm Ivory/Cream, 25% Dark Chocolate, 10% Burgundy & Muted Cocoa */
+  --palette-cream: #FFF0D1;
+  --palette-sidebar: #F5E5CC;
+  --palette-surface: #FFFAF0;
+  --palette-tint: #EFE2CA;
+  --palette-parchment: #E5D2B5;
+  --palette-ink: #3B3030;
+  --palette-muted: #795757;
+  --palette-active: #664343;
+  --palette-active-soft: #EFE4E2;
+
+  --btn-primary-bg: #3B3030;
+  --btn-primary-text: #FFFAF0;
+  --btn-primary-hover: #664343;
+
+  --atelier-cream: #FFF0D1;
+  --atelier-white: #FFFAF0;
+  --atelier-silk: #F5E5CC;
+  --atelier-oat: #EFE2CA;
+  --atelier-espresso: #3B3030;
+  --atelier-umber: #3B3030;
+  --atelier-cocoa: #795757;
+  --atelier-border: rgba(59, 48, 48, 0.16);
+  --atelier-border-subtle: rgba(59, 48, 48, 0.09);
+
+  --action-bordeaux: #664343;
+  --action-venetian: #3B3030;
+  --action-terracotta: #795757;
+  --action-cognac: #664343;
+  --action-camel: #F5E5CC;
+  --metric-accent: #664343;
+
+  --ai-accent: #664343;
+  --ai-accent-subtle: #EFE4E2;
+  --ai-accent-text: #664343;
+  --ai-accent-border: rgba(102, 67, 67, 0.28);
+
+  /* RGB Channels for Tailwind Opacity Modifiers */
+  --palette-cream-rgb: 255 240 209;
+  --palette-sidebar-rgb: 245 229 204;
+  --palette-surface-rgb: 255 250 240;
+  --palette-tint-rgb: 239 226 202;
+  --palette-parchment-rgb: 229 210 181;
+  --palette-ink-rgb: 59 48 48;
+  --palette-muted-rgb: 121 87 87;
+  --palette-active-rgb: 102 67 67;
+  --palette-active-soft-rgb: 239 228 226;
+
+  --btn-primary-bg-rgb: 59 48 48;
+  --btn-primary-text-rgb: 255 250 240;
+  --btn-primary-hover-rgb: 102 67 67;
+
+  --atelier-cream-rgb: 255 240 209;
+  --atelier-white-rgb: 255 250 240;
+  --atelier-silk-rgb: 245 229 204;
+  --atelier-oat-rgb: 239 226 202;
+  --atelier-espresso-rgb: 59 48 48;
+  --atelier-umber-rgb: 59 48 48;
+  --atelier-cocoa-rgb: 121 87 87;
+
+  --action-bordeaux-rgb: 102 67 67;
+  --action-venetian-rgb: 59 48 48;
+  --action-terracotta-rgb: 121 87 87;
+  --action-cognac-rgb: 102 67 67;
+  --action-camel-rgb: 245 229 204;
+  --metric-accent-rgb: 102 67 67;
+
+  --ai-accent-rgb: 102 67 67;
+  --ai-accent-subtle-rgb: 239 228 226;
+  --ai-accent-text-rgb: 102 67 67;
+}
+
+/* Dark Mode: Evening Espresso Couture (Deep Chocolate Surfaces, Warm Ivory Type, Burgundy & Cocoa Highlights) */
+html.dark {
+  --palette-cream: #1C1616;
+  --palette-sidebar: #241C1C;
+  --palette-surface: #2B2222;
+  --palette-tint: #362A2A;
+  --palette-parchment: #473737;
+  --palette-ink: #FFF0D1;
+  --palette-muted: #CDB8A6;
+  --palette-active: #B98383;
+  --palette-active-soft: #422A2A;
+
+  --btn-primary-bg: #FFF0D1;
+  --btn-primary-text: #3B3030;
+  --btn-primary-hover: #F5E5CC;
+
+  --atelier-cream: #1C1616;
+  --atelier-white: #2B2222;
+  --atelier-silk: #241C1C;
+  --atelier-oat: #362A2A;
+  --atelier-espresso: #FFF0D1;
+  --atelier-umber: #FFF0D1;
+  --atelier-cocoa: #CDB8A6;
+  --atelier-border: rgba(255, 240, 209, 0.16);
+  --atelier-border-subtle: rgba(255, 240, 209, 0.08);
+
+  --action-bordeaux: #B98383;
+  --action-venetian: #FFF0D1;
+  --action-terracotta: #CDB8A6;
+  --action-cognac: #B98383;
+  --action-camel: #473737;
+  --metric-accent: #B98383;
+
+  --ai-accent: #C79292;
+  --ai-accent-subtle: #3D2828;
+  --ai-accent-text: #FFF0D1;
+  --ai-accent-border: rgba(255, 240, 209, 0.22);
+
+  --palette-cream-rgb: 28 22 22;
+  --palette-sidebar-rgb: 36 28 28;
+  --palette-surface-rgb: 43 34 34;
+  --palette-tint-rgb: 54 42 42;
+  --palette-parchment-rgb: 71 55 55;
+  --palette-ink-rgb: 255 240 209;
+  --palette-muted-rgb: 205 184 166;
+  --palette-active-rgb: 185 131 131;
+  --palette-active-soft-rgb: 66 42 42;
+
+  --btn-primary-bg-rgb: 255 240 209;
+  --btn-primary-text-rgb: 59 48 48;
+  --btn-primary-hover-rgb: 245 229 204;
+
+  --atelier-cream-rgb: 28 22 22;
+  --atelier-white-rgb: 43 34 34;
+  --atelier-silk-rgb: 36 28 28;
+  --atelier-oat-rgb: 54 42 42;
+  --atelier-espresso-rgb: 255 240 209;
+  --atelier-umber-rgb: 255 240 209;
+  --atelier-cocoa-rgb: 205 184 166;
+
+  --action-bordeaux-rgb: 185 131 131;
+  --action-venetian-rgb: 255 240 209;
+  --action-terracotta-rgb: 205 184 166;
+  --action-cognac-rgb: 185 131 131;
+  --action-camel-rgb: 71 55 55;
+  --metric-accent-rgb: 185 131 131;
+
+  --ai-accent-rgb: 199 146 146;
+  --ai-accent-subtle-rgb: 61 40 40;
+  --ai-accent-text-rgb: 255 240 209;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html {
+  background-color: var(--palette-cream);
+  color: var(--palette-ink);
+  scroll-behavior: smooth;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  transition: background-color 0.25s ease, color 0.25s ease;
+}
+
+body {
+  margin: 0;
+  padding: 0;
+  background-color: var(--palette-cream);
+  color: var(--palette-ink);
+  font-family: var(--font-jakarta), system-ui, -apple-system, sans-serif;
+  min-height: 100vh;
+  overflow-x: hidden;
+  transition: background-color 0.25s ease, color 0.25s ease;
+}
+
+/* Warm vintage cocoa scrollbar */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: var(--palette-cream);
+}
+::-webkit-scrollbar-thumb {
+  background: var(--palette-muted);
+  border-radius: 999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: var(--palette-active);
+}
+
+/* 3D depth helpers */
+.perspective-1400 {
+  perspective: 1400px;
+}
+
+.preserve-3d {
+  transform-style: preserve-3d;
+}
+
+.backface-hidden {
+  backface-visibility: hidden;
+}
+
+/* Hairline utilities */
+.border-hairline {
+  border: 1px solid var(--atelier-border);
+}
+.border-hairline-subtle {
+  border: 1px solid var(--atelier-border-subtle);
+}
+
+/* Accessibility focus ring */
+.focus-ring {
+  outline: none;
+}
+.focus-ring:focus-visible {
+  outline: 2px solid var(--palette-active);
+  outline-offset: 2px;
+}
+
+/* Keep browser autofill harmonious in both Vintage Ivory and Evening Espresso modes */
+input:-webkit-autofill,
+input:-webkit-autofill:hover,
+input:-webkit-autofill:focus,
+input:-webkit-autofill:active {
+  -webkit-text-fill-color: var(--palette-ink) !important;
+  caret-color: var(--palette-ink);
+  -webkit-box-shadow: 0 0 0 1000px transparent inset !important;
+  transition: background-color 9999s ease-in-out 0s;
+}

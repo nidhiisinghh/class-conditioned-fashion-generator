@@ -52,19 +52,23 @@ def parse_args():
 
 
 def load_classifier(model_path: str, num_classes: int, device: torch.device):
-    model = models.resnet50()
-    in_features = model.fc.in_features
-    model.fc = nn.Sequential(
-        nn.Dropout(0.3),
-        nn.Linear(in_features, 256),
-        nn.ReLU(),
-        nn.Dropout(0.2),
-        nn.Linear(256, num_classes)
-    )
+    try:
+        from ml.training.train_classifier import build_model
+    except ImportError:
+        from train_classifier import build_model
+
+    backbone = "resnet50"
+    checkpoint = None
     if os.path.exists(model_path):
-        checkpoint = torch.load(model_path, map_location=device)
-        model.load_state_dict(checkpoint["model_state_dict"])
-        print(f"[Classifier] Loaded weights from {model_path}")
+        checkpoint = torch.load(model_path, map_location=device, weights_only=False)
+        if isinstance(checkpoint, dict):
+            backbone = str(checkpoint.get("backbone", "resnet50"))
+
+    model = build_model(num_classes, backbone=backbone)
+    if checkpoint is not None:
+        state = checkpoint["model_state_dict"] if isinstance(checkpoint, dict) and "model_state_dict" in checkpoint else checkpoint
+        model.load_state_dict(state)
+        print(f"[Classifier] Loaded {backbone} weights from {model_path} (val_acc={checkpoint.get('val_acc') if isinstance(checkpoint, dict) else 'n/a'})")
     else:
         print(f"[Classifier Warning] {model_path} not found. Using untrained weights for demonstration.")
     model.to(device)

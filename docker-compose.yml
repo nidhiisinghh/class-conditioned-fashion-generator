@@ -1,0 +1,63 @@
+version: "3.8"
+
+services:
+  db:
+    image: postgres:15-alpine
+    container_name: weave-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: weave_db
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgrespassword
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d weave_db"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  backend:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    container_name: weave-backend
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      - DATABASE_URL=postgresql://postgres:postgrespassword@db:5432/weave_db
+      - SECRET_KEY=${SECRET_KEY:-weave-super-secret-production-jwt-key-2026-fashion-ideation}
+      - ALGORITHM=HS256
+      - ALLOW_DEMO_USER=false
+      - COOKIE_SECURE=false
+      - BACKEND_CORS_ORIGINS=["http://localhost:3000","http://127.0.0.1:3000"]
+      - DEVICE=auto
+      - USE_MOCK_DIFFUSION=false
+    ports:
+      - "8000:8000"
+    volumes:
+      - backend_media:/app/backend/media
+
+  frontend:
+    build:
+      context: .
+      dockerfile: frontend/Dockerfile
+    container_name: weave-frontend
+    restart: unless-stopped
+    depends_on:
+      - backend
+    environment:
+      - BACKEND_INTERNAL_URL=http://backend:8000
+      - NEXT_PUBLIC_AUTH_DISABLED=false
+      - NODE_ENV=production
+    ports:
+      - "3000:3000"
+
+volumes:
+  postgres_data:
+  backend_media:
+

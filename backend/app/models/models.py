@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 from sqlalchemy import (
     Column, String, Boolean, DateTime, ForeignKey, Text, Float, Integer, JSON
 )
-from sqlalchemy.orm import relationship
+from sqlalchemy.orm import backref, relationship
 from backend.app.core.database import Base
 
 def gen_uuid() -> str:
@@ -78,7 +78,7 @@ class Generation(Base):
     # Relationships
     user = relationship("User", back_populates="generations")
     concepts = relationship("ConceptImage", back_populates="generation", cascade="all, delete-orphan")
-    parent = relationship("Generation", remote_side=[id], backref="children")
+    parent = relationship("Generation", remote_side=[id], backref=backref("children", passive_deletes=True))
 
 
 class ConceptImage(Base):
@@ -93,7 +93,7 @@ class ConceptImage(Base):
     generation = relationship("Generation", back_populates="concepts")
     score = relationship("ImageScore", back_populates="concept_image", uselist=False, cascade="all, delete-orphan")
     edit_events = relationship("EditEvent", back_populates="concept_image", cascade="all, delete-orphan")
-    board_items = relationship("BoardItem", back_populates="concept_image")
+    board_items = relationship("BoardItem", back_populates="concept_image", cascade="all, delete-orphan")
 
 
 class ImageScore(Base):

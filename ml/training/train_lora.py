@@ -152,7 +152,40 @@ def parse_args():
         default=42,
         help="Random seed for reproducible training.",
     )
+    parser.add_argument(
+        "--max_samples",
+        type=int,
+        default=6000,
+        help="Maximum balanced dataset samples to use for LoRA fine-tuning.",
+    )
+    parser.add_argument(
+        "--snr_gamma",
+        type=float,
+        default=5.0,
+        help="Min-SNR loss weighting gamma (0 disables).",
+    )
+    parser.add_argument(
+        "--noise_offset",
+        type=float,
+        default=0.05,
+        help="Noise offset to improve dark/bright fabric contrast.",
+    )
+    parser.add_argument(
+        "--caption_dropout",
+        type=float,
+        default=0.10,
+        help="Probability of dropping captions to strengthen CFG.",
+    )
     return parser.parse_args()
+
+
+def compute_snr(noise_scheduler, timesteps: torch.Tensor) -> torch.Tensor:
+    """Computes Signal-to-Noise Ratio per timestep for Min-SNR loss weighting."""
+    alphas_cumprod = noise_scheduler.alphas_cumprod.to(device=timesteps.device)
+    sqrt_alphas_cumprod = alphas_cumprod[timesteps] ** 0.5
+    sqrt_one_minus_alphas_cumprod = (1.0 - alphas_cumprod[timesteps]) ** 0.5
+    snr = (sqrt_alphas_cumprod / sqrt_one_minus_alphas_cumprod) ** 2
+    return snr
 
 
 def find_latest_checkpoint(output_dir: str) -> Optional[str]:
@@ -232,6 +265,8 @@ def main():
         data_dir=args.data_dir,
         tokenizer=tokenizer,
         size=args.resolution,
+        max_samples=args.max_samples,
+        caption_dropout=args.caption_dropout,
     )
 
     train_dataloader = DataLoader(
@@ -302,8 +337,14 @@ def main():
                 latents = vae.encode(batch["pixel_values"].to(dtype=weight_dtype)).latent_dist.sample()
                 latents = latents * vae.config.scaling_factor
 
-                # Sample noise
+                # Sample noise (with optional noise offset for crisp studio whites/darks)
                 noise = torch.randn_like(latents)
+                if args.noise_offset > 0:
+                    noise = noise + args.noise_offset * torch.randn(
+                        (latents.shape[0], latents.shape[1], 1, 1),
+                        device=latents.device,
+                        dtype=noise.dtype,
+                    )
                 bsz = latents.shape[0]
                 # Sample a random timestep for each image
                 timesteps = torch.randint(0, noise_scheduler.config.num_train_timesteps, (bsz,), device=latents.device)
@@ -318,7 +359,7 @@ def main():
                 # Predict the noise residual
                 model_pred = unet(noisy_latents, timesteps, encoder_hidden_states).sample
 
-                # Compute loss (MSE between noise and prediction)
+                # Compute loss (MSE with Min-SNR weighting)
                 if noise_scheduler.config.prediction_type == "epsilon":
                     target = noise
                 elif noise_scheduler.config.prediction_type == "v_prediction":
@@ -326,7 +367,20 @@ def main():
                 else:
                     target = noise
 
-                loss = F.mse_loss(model_pred.float(), target.float(), reduction="mean")
+                if args.snr_gamma > 0:
+                    snr = compute_snr(noise_scheduler, timesteps)
+                    mse_loss_weights = torch.stack(
+                        [snr, args.snr_gamma * torch.ones_like(timesteps, dtype=snr.dtype)], dim=1
+                    ).min(dim=1)[0]
+                    if noise_scheduler.config.prediction_type == "v_prediction":
+                        mse_loss_weights = mse_loss_weights / (snr + 1)
+                    else:
+                        mse_loss_weights = mse_loss_weights / snr
+                    per_sample_loss = F.mse_loss(model_pred.float(), target.float(), reduction="none")
+                    per_sample_loss = per_sample_loss.mean(dim=list(range(1, len(per_sample_loss.shape)))) * mse_loss_weights
+                    loss = per_sample_loss.mean()
+                else:
+                    loss = F.mse_loss(model_pred.float(), target.float(), reduction="mean")
 
                 accelerator.backward(loss)
                 if accelerator.sync_gradients:

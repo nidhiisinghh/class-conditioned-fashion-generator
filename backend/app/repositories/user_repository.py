@@ -45,12 +45,21 @@ class UserRepository:
         return token
 
     def get_valid_refresh_token(self, token_hash: str) -> Optional[RefreshToken]:
-        now = datetime.now(timezone.utc)
-        return self.db.query(RefreshToken).filter(
+        token = self.db.query(RefreshToken).filter(
             RefreshToken.token_hash == token_hash,
-            RefreshToken.revoked == False,
-            RefreshToken.expires_at > now
+            RefreshToken.revoked == False,  # noqa: E712
         ).first()
+        if not token:
+            return None
+        now = datetime.now(timezone.utc)
+        exp = token.expires_at
+        if exp.tzinfo is None:
+            exp = exp.replace(tzinfo=timezone.utc)
+        if exp <= now:
+            token.revoked = True
+            self.db.commit()
+            return None
+        return token
 
     def revoke_refresh_token(self, token_hash: str) -> bool:
         token = self.db.query(RefreshToken).filter(RefreshToken.token_hash == token_hash).first()

@@ -119,52 +119,61 @@ print("Loading REAL fashion dataset from Hugging Face: ashraq/fashion-product-im
 hf_raw = load_dataset("ashraq/fashion-product-images-small", split="train")
 
 class FashionDiffusionDataset(Dataset):
-    def __init__(self, raw_ds=None, tokenizer=None, size=512, max_samples=3000):
+    def __init__(self, raw_ds=None, tokenizer=None, size=512, max_samples=6000, caption_dropout=0.10, seed=42):
         self.tokenizer = tokenizer
+        self.caption_dropout = caption_dropout
         self.items = []
         self.transforms = transforms.Compose([
-            transforms.Resize(size, interpolation=transforms.InterpolationMode.BILINEAR),
+            transforms.Resize(size, interpolation=transforms.InterpolationMode.BICUBIC),
             transforms.CenterCrop(size),
             transforms.ToTensor(),
             transforms.Normalize([0.5, 0.5, 0.5], [0.5, 0.5, 0.5])
         ])
         ds = raw_ds if raw_ds is not None else hf_raw
+        rng = random.Random(seed)
+        buckets = {c: [] for c in FASHION_CATEGORIES}
         for row in ds:
             if row.get("masterCategory") == "Apparel":
-                art = row.get("articleType", "")
-                cat = ARTICLE_MAP.get(art, "Top")
-                col = row.get("baseColour", "")
-                name = row.get("productDisplayName", f"{col} {cat}")
-                prompt = f"a high-end designer {col.lower()} {name.lower()}, studio fashion photography, neutral background"
-                self.items.append({
+                art = (row.get("articleType") or "").strip()
+                cat = ARTICLE_MAP.get(art)
+                if not cat or row.get("image") is None:
+                    continue
+                col = (row.get("baseColour") or "").strip()
+                name = (row.get("productDisplayName") or f"{col} {cat}").strip()
+                prompt = f"{col.lower()} {name.lower()}, {cat.lower()}, studio garment photography, neutral background".strip(", ")
+                buckets[cat].append({
                     "pil_image": row["image"],
                     "text": prompt,
                     "category": cat,
                     "category_idx": CATEGORY_TO_IDX[cat]
                 })
-                if max_samples and len(self.items) >= max_samples:
-                    break
-        print(f"[READY] Loaded {len(self.items)} REAL fashion catalog garments (Dresses, Jackets, Shirts, Pants, etc.)!")
+        per_cat = max(1, max_samples // len(FASHION_CATEGORIES)) if max_samples else None
+        for cat in FASHION_CATEGORIES:
+            rng.shuffle(buckets[cat])
+            self.items.extend(buckets[cat][:per_cat] if per_cat else buckets[cat])
+        rng.shuffle(self.items)
+        print(f"[READY] Loaded {len(self.items)} stratified fashion catalog garments across {len(FASHION_CATEGORIES)} categories!")
 
     def __len__(self): return len(self.items)
 
     def __getitem__(self, idx):
         it = self.items[idx]
         img = it["pil_image"].convert("RGB")
+        txt = "" if (self.caption_dropout > 0 and random.random() < self.caption_dropout) else it["text"]
         res = {
             "pixel_values": self.transforms(img),
             "category_idx": torch.tensor(it["category_idx"], dtype=torch.long),
-            "text": it["text"]
+            "text": txt
         }
         if self.tokenizer:
             res["input_ids"] = self.tokenizer(
-                it["text"], max_length=self.tokenizer.model_max_length,
+                txt, max_length=self.tokenizer.model_max_length,
                 padding="max_length", truncation=True, return_tensors="pt"
             ).input_ids[0]
         return res
 
-# Instantiate real dataset
-real_train_dataset = FashionDiffusionDataset(hf_raw, size=512, max_samples=3000)
+# Instantiate real stratified dataset
+real_train_dataset = FashionDiffusionDataset(hf_raw, size=512, max_samples=6000)
 ```
 
 ---
@@ -220,8 +229,8 @@ lora_config = LoraConfig(
 unet = get_peft_model(unet, lora_config)
 unet.print_trainable_parameters()
 
-# 3. Dataset & Dataloader
-train_dataset = FashionDiffusionDataset(data_dir=None, tokenizer=tokenizer, size=RESOLUTION)
+# 3. Dataset & Dataloader (stratified across 12 categories + 10% caption dropout)
+train_dataset = FashionDiffusionDataset(hf_raw, tokenizer=tokenizer, size=RESOLUTION, max_samples=6000, caption_dropout=0.10)
 train_loader = DataLoader(train_dataset, batch_size=BATCH_SIZE, shuffle=True, num_workers=2)
 
 optimizer = torch.optim.AdamW(filter(lambda p: p.requires_grad, unet.parameters()), lr=LR, weight_decay=1e-2)
@@ -238,7 +247,9 @@ if existing_ckpts:
     accelerator.load_state(latest_ckpt)
     global_step = int(os.path.basename(latest_ckpt).split("-")[-1])
 
-# 5. Optimization Loop
+# 5. Optimization Loop (with Min-SNR weighting & noise offset)
+SNR_GAMMA = 5.0
+NOISE_OFFSET = 0.05
 print(f"Starting Fashion LoRA training from step {global_step} to {MAX_STEPS}...")
 pbar = tqdm(range(global_step, MAX_STEPS), desc="Training Fashion LoRA")
 
@@ -249,15 +260,21 @@ while global_step < MAX_STEPS:
             # Encode images to latent space with frozen VAE
             latents = vae.encode(batch["pixel_values"].to(dtype=torch.float16)).latent_dist.sample() * vae.config.scaling_factor
             noise = torch.randn_like(latents)
+            if NOISE_OFFSET > 0:
+                noise = noise + NOISE_OFFSET * torch.randn((latents.shape[0], latents.shape[1], 1, 1), device=latents.device, dtype=noise.dtype)
             timesteps = torch.randint(0, noise_scheduler.config.num_train_timesteps, (latents.shape[0],), device=latents.device).long()
             noisy_latents = noise_scheduler.add_noise(latents, noise, timesteps)
             
             # Text conditioning
             encoder_hidden_states = text_encoder(batch["input_ids"])[0]
 
-            # Predict noise residual
+            # Predict noise residual with Min-SNR weighting
             model_pred = unet(noisy_latents, timesteps, encoder_hidden_states).sample
-            loss = F.mse_loss(model_pred.float(), noise.float(), reduction="mean")
+            alphas_cumprod = noise_scheduler.alphas_cumprod.to(device=timesteps.device)
+            snr = ((alphas_cumprod[timesteps] ** 0.5) / ((1.0 - alphas_cumprod[timesteps]) ** 0.5)) ** 2
+            w = torch.stack([snr, torch.full_like(snr, SNR_GAMMA)], dim=1).min(dim=1)[0] / snr
+            per_sample = F.mse_loss(model_pred.float(), noise.float(), reduction="none").mean(dim=[1, 2, 3])
+            loss = (per_sample * w).mean()
 
             accelerator.backward(loss)
             if accelerator.sync_gradients:
@@ -290,43 +307,63 @@ print(f"\n[SUCCESS] Fashion LoRA weights saved to: {final_lora_dir}")
 
 ---
 
-### Cell 6: Train Category Consistency Classifier (ResNet50)
-Trains the scoring model used by the `EvaluationService` to ensure generated fashion concepts match the requested category ($\ge 90\%$ agreement target).
+### Cell 6: Train Category Consistency Classifier (ConvNeXt-Small)
+Trains the scoring model used by the `EvaluationService` with stratified balanced sampling across all 12 classes, separate train/validation augmentations, and label smoothing.
 ```python
 # [Cell 6] Category Classifier Training
+import json, random
+from collections import Counter
 import torch
 import torch.nn as nn
 from torchvision import models, transforms
-from torch.utils.data import DataLoader, random_split
+from torch.utils.data import DataLoader, WeightedRandomSampler
 
 CLASSIFIER_DIR = "/content/drive/MyDrive/weave/checkpoints/classifier"
 os.makedirs(CLASSIFIER_DIR, exist_ok=True)
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-# Fine-tune ResNet-50 head
+# Fine-tune ConvNeXt-Small (upper stages + custom classification head)
+BACKBONE = "convnext_small"
 num_classes = len(FASHION_CATEGORIES)
-cls_model = models.resnet50(weights=models.ResNet50_Weights.DEFAULT)
+cls_model = models.convnext_small(weights=models.ConvNeXt_Small_Weights.DEFAULT)
 for name, param in cls_model.named_parameters():
-    if "layer4" not in name and "fc" not in name:
+    if not any(tag in name for tag in ("features.6", "features.7", "classifier")):
         param.requires_grad = False
 
-cls_model.fc = nn.Sequential(
+in_features = cls_model.classifier[2].in_features
+cls_model.classifier[2] = nn.Sequential(
     nn.Dropout(0.3),
-    nn.Linear(cls_model.fc.in_features, 256),
-    nn.ReLU(),
+    nn.Linear(in_features, 256),
+    nn.GELU(),
     nn.Dropout(0.2),
     nn.Linear(256, num_classes)
 )
 cls_model = cls_model.to(device)
 
-# Dataset
-base_ds = FashionDiffusionDataset(size=224, max_samples=250)
+# Stratified balanced dataset (12,000 max balanced samples across 12 categories)
+base_ds = FashionDiffusionDataset(hf_raw, size=256, max_samples=12000, caption_dropout=0.0)
+
+rng = random.Random(42)
+by_cat = {}
+for it in base_ds.items:
+    by_cat.setdefault(int(it["category_idx"]), []).append(it)
+train_items, val_items = [], []
+for k in sorted(by_cat):
+    b = list(by_cat[k]); rng.shuffle(b)
+    n_val = max(1, int(round(len(b) * 0.2))) if len(b) > 1 else 0
+    val_items.extend(b[:n_val]); train_items.extend(b[n_val:])
 
 class ClsDataset(torch.utils.data.Dataset):
-    def __init__(self, items):
+    def __init__(self, items, is_train=True):
         self.items = items
         self.tf = transforms.Compose([
-            transforms.Resize(224),
+            transforms.RandomResizedCrop(224, scale=(0.75, 1.0)),
+            transforms.RandomHorizontalFlip(),
+            transforms.ColorJitter(0.15, 0.15, 0.15, 0.03),
+            transforms.ToTensor(),
+            transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225])
+        ]) if is_train else transforms.Compose([
+            transforms.Resize(256),
             transforms.CenterCrop(224),
             transforms.ToTensor(),
             transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225])
@@ -334,24 +371,30 @@ class ClsDataset(torch.utils.data.Dataset):
     def __len__(self): return len(self.items)
     def __getitem__(self, idx):
         it = self.items[idx]
-        img = Image.open(it["image_path"]).convert("RGB")
-        return self.tf(img), it["category_idx"]
+        img = it["pil_image"].convert("RGB") if "pil_image" in it else Image.open(it["image_path"]).convert("RGB")
+        return self.tf(img), int(it["category_idx"])
 
-full_ds = ClsDataset(base_ds.items)
-train_len = int(0.8 * len(full_ds))
-train_ds, val_ds = random_split(full_ds, [train_len, len(full_ds) - train_len], generator=torch.Generator().manual_seed(42))
+train_ds = ClsDataset(train_items, is_train=True)
+val_ds = ClsDataset(val_items, is_train=False)
+counts = Counter(int(it["category_idx"]) for it in train_items)
+weights = [1.0 / max(counts[int(it["category_idx"])], 1) for it in train_items]
+sampler = WeightedRandomSampler(weights, num_samples=len(train_items), replacement=True)
 
-train_loader = DataLoader(train_ds, batch_size=16, shuffle=True)
-val_loader = DataLoader(val_ds, batch_size=16, shuffle=False)
+train_loader = DataLoader(train_ds, batch_size=32, sampler=sampler, num_workers=2)
+val_loader = DataLoader(val_ds, batch_size=32, shuffle=False, num_workers=2)
 
-criterion = nn.CrossEntropyLoss()
-optimizer = torch.optim.AdamW(filter(lambda p: p.requires_grad, cls_model.parameters()), lr=3e-4)
+criterion = nn.CrossEntropyLoss(label_smoothing=0.1)
+head_p = [p for n, p in cls_model.named_parameters() if p.requires_grad and "classifier" in n]
+body_p = [p for n, p in cls_model.named_parameters() if p.requires_grad and "classifier" not in n]
+optimizer = torch.optim.AdamW([{"params": body_p, "lr": 7.5e-5}, {"params": head_p, "lr": 3e-4}], weight_decay=1e-2)
+scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=12)
 
-print("Training Category Consistency Classifier...")
+print(f"Training Category Classifier ({len(train_ds)} train / {len(val_ds)} val)...")
 best_acc = 0.0
-for epoch in range(1, 11):
+save_path = os.path.join(CLASSIFIER_DIR, "fashion_classifier_best.pt")
+for epoch in range(1, 13):
     cls_model.train()
-    total_loss, correct, total = 0, 0, 0
+    correct, total = 0, 0
     for imgs, lbls in train_loader:
         imgs, lbls = imgs.to(device), lbls.to(device)
         optimizer.zero_grad()
@@ -359,12 +402,11 @@ for epoch in range(1, 11):
         loss = criterion(outs, lbls)
         loss.backward()
         optimizer.step()
-        total_loss += loss.item() * imgs.size(0)
         _, preds = torch.max(outs, 1)
         correct += (preds == lbls).sum().item()
         total += lbls.size(0)
+    scheduler.step()
 
-    # Validation
     cls_model.eval()
     val_correct, val_total = 0, 0
     with torch.no_grad():
@@ -376,11 +418,13 @@ for epoch in range(1, 11):
             val_total += lbls.size(0)
 
     val_acc = val_correct / max(val_total, 1)
-    print(f"Epoch {epoch:02d} | Train Acc: {correct/total*100:.1f}% | Val Acc: {val_acc*100:.1f}%")
+    print(f"Epoch {epoch:02d} | Train Acc: {correct/max(total,1)*100:.1f}% | Val Acc: {val_acc*100:.1f}%")
     if val_acc >= best_acc:
         best_acc = val_acc
-        save_path = os.path.join(CLASSIFIER_DIR, "fashion_classifier_best.pt")
-        torch.save({"model_state_dict": cls_model.state_dict(), "val_acc": val_acc, "categories": FASHION_CATEGORIES}, save_path)
+        torch.save({"epoch": epoch, "backbone": BACKBONE, "model_state_dict": cls_model.state_dict(), "val_acc": val_acc, "categories": FASHION_CATEGORIES}, save_path)
+
+with open(os.path.join(CLASSIFIER_DIR, "category_labels.json"), "w") as f:
+    json.dump({"backbone": BACKBONE, "categories": FASHION_CATEGORIES, "best_val_acc": best_acc}, f, indent=2)
 
 print(f"\n[SUCCESS] Best Classifier saved with {best_acc*100:.2f}% accuracy to: {save_path}")
 ```

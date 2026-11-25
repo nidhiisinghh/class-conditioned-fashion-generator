@@ -1,27 +1,54 @@
 """
 Weave Authentication Endpoints (/api/v1/auth)
-Implements JWT access tokens and secure HTTP-only refresh tokens (PRD Document 7.1).
+Implements JWT access tokens and rotating HTTP-only refresh tokens (PRD Document 7.1).
 """
 
-from datetime import datetime, timezone
 from fastapi import APIRouter, Depends, HTTPException, status, Response, Request
 from sqlalchemy.orm import Session
 
+from typing import Optional
 from backend.app.core.config import settings
 from backend.app.core.database import get_db
 from backend.app.core.security import (
     verify_password,
-    get_password_hash,
     create_access_token,
     create_refresh_token,
     hash_token,
 )
 from backend.app.models.models import User
-from backend.app.schemas.schemas import UserCreate, UserLogin, UserResponse, TokenResponse
+from backend.app.schemas.schemas import UserCreate, UserLogin, UserResponse, TokenResponse, TokenRefreshRequest
 from backend.app.repositories.user_repository import UserRepository
 from backend.app.api.deps import get_current_user
 
 router = APIRouter(prefix="/auth", tags=["Authentication"])
+
+REFRESH_COOKIE_NAME = "weave_refresh_token"
+
+
+def _set_refresh_cookie(response: Response, raw_refresh: str) -> None:
+    response.set_cookie(
+        key=REFRESH_COOKIE_NAME,
+        value=raw_refresh,
+        httponly=True,
+        secure=settings.COOKIE_SECURE,
+        max_age=settings.REFRESH_TOKEN_EXPIRE_DAYS * 86400,
+        samesite="lax",
+        path="/",
+    )
+
+
+def _issue_session_tokens(user: User, response: Response, user_repo: UserRepository) -> TokenResponse:
+    access_token = create_access_token(subject=user.id)
+    raw_refresh, token_hash, expires_at = create_refresh_token()
+    user_repo.create_refresh_token(user_id=user.id, token_hash=token_hash, expires_at=expires_at)
+    _set_refresh_cookie(response, raw_refresh)
+
+    return TokenResponse(
+        user=UserResponse.model_validate(user),
+        access_token=access_token,
+        expires_in=settings.ACCESS_TOKEN_EXPIRE_MINUTES * 60,
+        refresh_token=raw_refresh,
+    )
 
 
 @router.post("/signup", response_model=TokenResponse, status_code=status.HTTP_201_CREATED)
@@ -41,24 +68,7 @@ def signup(payload: UserCreate, response: Response, db: Session = Depends(get_db
         display_name=payload.display_name,
         role="designer"
     )
-
-    access_token = create_access_token(subject=user.id)
-    raw_refresh, token_hash, expires_at = create_refresh_token()
-    user_repo.create_refresh_token(user_id=user.id, token_hash=token_hash, expires_at=expires_at)
-
-    response.set_cookie(
-        key="weave_refresh_token",
-        value=raw_refresh,
-        httponly=True,
-        max_age=settings.REFRESH_TOKEN_EXPIRE_DAYS * 86400,
-        samesite="lax",
-    )
-
-    return TokenResponse(
-        user=UserResponse.model_validate(user),
-        access_token=access_token,
-        expires_in=settings.ACCESS_TOKEN_EXPIRE_MINUTES * 60,
-    )
+    return _issue_session_tokens(user, response, user_repo)
 
 
 @router.post("/login", response_model=TokenResponse)
@@ -78,33 +88,26 @@ def login(payload: UserLogin, response: Response, db: Session = Depends(get_db))
             detail="Account is inactive."
         )
 
-    access_token = create_access_token(subject=user.id)
-    raw_refresh, token_hash, expires_at = create_refresh_token()
-    user_repo.create_refresh_token(user_id=user.id, token_hash=token_hash, expires_at=expires_at)
-
-    response.set_cookie(
-        key="weave_refresh_token",
-        value=raw_refresh,
-        httponly=True,
-        max_age=settings.REFRESH_TOKEN_EXPIRE_DAYS * 86400,
-        samesite="lax",
-    )
-
-    return TokenResponse(
-        user=UserResponse.model_validate(user),
-        access_token=access_token,
-        expires_in=settings.ACCESS_TOKEN_EXPIRE_MINUTES * 60,
-    )
+    return _issue_session_tokens(user, response, user_repo)
 
 
 @router.post("/refresh", response_model=TokenResponse)
-def refresh_token(request: Request, response: Response, db: Session = Depends(get_db)):
-    """Exchanges an HTTP-only refresh token for a fresh access token."""
-    raw_token = request.cookies.get("weave_refresh_token")
+def refresh_token(
+    request: Request,
+    response: Response,
+    payload: Optional[TokenRefreshRequest] = None,
+    db: Session = Depends(get_db)
+):
+    """Exchanges an HTTP-only refresh token or body token for fresh access & rotated refresh tokens."""
+    raw_token = (
+        request.cookies.get(REFRESH_COOKIE_NAME)
+        or (payload.refresh_token if payload else None)
+        or request.headers.get("x-refresh-token")
+    )
     if not raw_token:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Refresh token cookie missing."
+            detail="Refresh token missing. Please log in again."
         )
 
     user_repo = UserRepository(db)
@@ -114,47 +117,47 @@ def refresh_token(request: Request, response: Response, db: Session = Depends(ge
     if not db_token:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid or revoked refresh token."
-        )
-
-    now = datetime.now(timezone.utc)
-    token_exp = db_token.expires_at
-    if token_exp.tzinfo is None:
-        token_exp = token_exp.replace(tzinfo=timezone.utc)
-
-    if token_exp < now:
-        user_repo.revoke_refresh_token(token_hash)
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Refresh token has expired."
+            detail="Invalid, expired, or revoked refresh token."
         )
 
     user = user_repo.get_by_id(db_token.user_id)
     if not user or not user.is_active:
+        user_repo.revoke_refresh_token(token_hash)
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="User account inactive or deleted."
         )
 
-    # Issue new access token
-    new_access_token = create_access_token(subject=user.id)
-    return TokenResponse(
-        user=UserResponse.model_validate(user),
-        access_token=new_access_token,
-        expires_in=settings.ACCESS_TOKEN_EXPIRE_MINUTES * 60,
-    )
+    # Rotate refresh token: revoke the consumed token and mint a replacement
+    user_repo.revoke_refresh_token(token_hash)
+    return _issue_session_tokens(user, response, user_repo)
 
 
 @router.post("/logout")
-def logout(request: Request, response: Response, db: Session = Depends(get_db)):
+def logout(
+    request: Request,
+    response: Response,
+    payload: Optional[TokenRefreshRequest] = None,
+    db: Session = Depends(get_db)
+):
     """Revokes refresh token and clears cookie."""
-    raw_token = request.cookies.get("weave_refresh_token")
+    raw_token = (
+        request.cookies.get(REFRESH_COOKIE_NAME)
+        or (payload.refresh_token if payload else None)
+        or request.headers.get("x-refresh-token")
+    )
     if raw_token:
         user_repo = UserRepository(db)
         token_hash = hash_token(raw_token)
         user_repo.revoke_refresh_token(token_hash)
 
-    response.delete_cookie(key="weave_refresh_token")
+    response.delete_cookie(
+        key=REFRESH_COOKIE_NAME,
+        httponly=True,
+        secure=settings.COOKIE_SECURE,
+        samesite="lax",
+        path="/",
+    )
     return {"message": "Logged out successfully"}
 
 

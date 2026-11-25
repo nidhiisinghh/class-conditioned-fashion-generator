@@ -1,11 +1,12 @@
 """
 Weave Generation Repository
-Handles database access for generations, concept images, scores, and edit history.
+Handles database access for generations, concept images, scores, uploads, and edit history.
 """
 
 from typing import List, Optional, Dict, Any
-from sqlalchemy.orm import Session, joinedload
-from backend.app.models.models import Generation, ConceptImage, ImageScore, EditEvent
+from sqlalchemy.orm import Session, joinedload, selectinload
+from backend.app.models.models import Generation, ConceptImage, ImageScore, EditEvent, Upload
+
 
 class GenerationRepository:
     def __init__(self, db: Session):
@@ -68,7 +69,7 @@ class GenerationRepository:
     def get_generation_by_id(self, generation_id: str) -> Optional[Generation]:
         return (
             self.db.query(Generation)
-            .options(joinedload(Generation.concepts).joinedload(ConceptImage.score))
+            .options(selectinload(Generation.concepts).joinedload(ConceptImage.score))
             .filter(Generation.id == generation_id)
             .first()
         )
@@ -80,6 +81,9 @@ class GenerationRepository:
             .filter(ConceptImage.id == concept_image_id)
             .first()
         )
+
+    def get_upload_by_id(self, upload_id: str) -> Optional[Upload]:
+        return self.db.query(Upload).filter(Upload.id == upload_id).first()
 
     def record_edit_event(
         self,
@@ -102,33 +106,56 @@ class GenerationRepository:
     def get_recent_by_user(self, user_id: str, limit: int = 20) -> List[Generation]:
         return (
             self.db.query(Generation)
-            .options(joinedload(Generation.concepts).joinedload(ConceptImage.score))
+            .options(selectinload(Generation.concepts).joinedload(ConceptImage.score))
             .filter(Generation.user_id == user_id)
             .order_by(Generation.created_at.desc())
             .limit(limit)
             .all()
         )
 
-    def get_lineage(self, concept_image_id: str) -> List[Generation]:
-        """
-        Walks parent_generation_id backwards to trace the original root brief.
-        Powers the Design Brief Export (PRD Document 8.2).
-        """
-        lineage = []
-        concept = self.get_concept_by_id(concept_image_id)
-        if not concept:
-            return lineage
+    def delete_generation(self, generation_id: str) -> bool:
+        gen = self.db.query(Generation).filter(Generation.id == generation_id).first()
+        if not gen:
+            return False
+        # Clear FK references in SQL before ORM delete so concurrent deletes never raise StaleDataError
+        self.db.query(Generation).filter(
+            Generation.parent_generation_id == generation_id
+        ).update({Generation.parent_generation_id: None}, synchronize_session=False)
+        self.db.query(EditEvent).filter(
+            EditEvent.resulting_generation_id == generation_id
+        ).update({EditEvent.resulting_generation_id: None}, synchronize_session=False)
+        self.db.expire(gen, ["children"])
+        self.db.delete(gen)
+        self.db.commit()
+        return True
 
-        current_gen = concept.generation
+    def get_generation_lineage(self, generation_id: str) -> List[Generation]:
+        """Walks parent_generation_id backwards from a generation to its root."""
+        lineage: List[Generation] = []
+        current_gen = self.db.query(Generation).filter(Generation.id == generation_id).first()
         visited = set()
 
         while current_gen and current_gen.id not in visited:
             visited.add(current_gen.id)
             lineage.append(current_gen)
             if current_gen.parent_generation_id:
-                current_gen = self.db.query(Generation).filter(Generation.id == current_gen.parent_generation_id).first()
+                current_gen = (
+                    self.db.query(Generation)
+                    .filter(Generation.id == current_gen.parent_generation_id)
+                    .first()
+                )
             else:
                 break
 
-        lineage.reverse()  # Chronological order from root to current
+        lineage.reverse()
         return lineage
+
+    def get_lineage(self, concept_image_id: str) -> List[Generation]:
+        """
+        Walks parent_generation_id backwards to trace the original root brief.
+        Powers the Design Brief Export (PRD Document 8.2).
+        """
+        concept = self.get_concept_by_id(concept_image_id)
+        if not concept or not concept.generation:
+            return []
+        return self.get_generation_lineage(concept.generation.id)

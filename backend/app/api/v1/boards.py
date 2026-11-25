@@ -11,14 +11,15 @@ from backend.app.core.database import get_db
 from backend.app.models.models import User
 from backend.app.schemas.schemas import (
     BoardCreate,
+    BoardUpdate,
     BoardResponse,
     BoardItemCreate,
     BoardItemUpdate,
     BoardItemResponse,
-    ConceptImageResponse,
 )
 from backend.app.services.board_service import BoardService
 from backend.app.api.deps import get_current_user
+from backend.app.api.serializers import serialize_board_item
 
 router = APIRouter(prefix="/boards", tags=["Boards"])
 
@@ -71,32 +72,7 @@ def get_board(
     """Retrieves a moodboard along with its pinned concept items."""
     service = BoardService(db)
     board = service.get_board(board_id, current_user.id)
-
-    items_data = []
-    for item in board.items or []:
-        c = item.concept_image
-        c_resp = None
-        if c:
-            score = c.score
-            c_resp = ConceptImageResponse(
-                concept_image_id=c.id,
-                url=c.file_path,
-                category_consistency_prob=score.category_consistency_prob if score else 0.90,
-                predicted_category=score.predicted_category if score else "Garment",
-                diversity_score=score.diversity_score if score else 0.50,
-                style_alignment_score=score.style_alignment_score if score else 0.70,
-            )
-
-        items_data.append(BoardItemResponse(
-            id=item.id,
-            board_id=item.board_id,
-            concept_image_id=item.concept_image_id,
-            position_x=item.position_x,
-            position_y=item.position_y,
-            annotation=item.annotation,
-            concept_image=c_resp,
-            added_at=item.added_at,
-        ))
+    items_data = [serialize_board_item(item) for item in (board.items or [])]
 
     return BoardResponse(
         id=board.id,
@@ -105,6 +81,25 @@ def get_board(
         created_at=board.created_at,
         item_count=len(items_data),
         items=items_data
+    )
+
+
+@router.patch("/{board_id}", response_model=BoardResponse)
+def update_board(
+    board_id: str,
+    payload: BoardUpdate,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    """Renames a moodboard owned by the current designer."""
+    service = BoardService(db)
+    board = service.update_board(board_id, current_user.id, payload.title)
+    return BoardResponse(
+        id=board.id,
+        title=board.title,
+        owner_id=board.owner_id,
+        created_at=board.created_at,
+        item_count=len(board.items) if board.items else 0,
     )
 
 
@@ -137,16 +132,7 @@ def pin_concept_to_board(
         position_y=payload.position_y,
         annotation=payload.annotation
     )
-    return BoardItemResponse(
-        id=item.id,
-        board_id=item.board_id,
-        concept_image_id=item.concept_image_id,
-        position_x=item.position_x,
-        position_y=item.position_y,
-        annotation=item.annotation,
-        concept_image=None,
-        added_at=item.added_at,
-    )
+    return serialize_board_item(item)
 
 
 @router.patch("/{board_id}/items/{item_id}", response_model=BoardItemResponse)
@@ -167,16 +153,7 @@ def update_board_item(
         position_y=payload.position_y,
         annotation=payload.annotation
     )
-    return BoardItemResponse(
-        id=item.id,
-        board_id=item.board_id,
-        concept_image_id=item.concept_image_id,
-        position_x=item.position_x,
-        position_y=item.position_y,
-        annotation=item.annotation,
-        concept_image=None,
-        added_at=item.added_at,
-    )
+    return serialize_board_item(item)
 
 
 @router.delete("/{board_id}/items/{item_id}")

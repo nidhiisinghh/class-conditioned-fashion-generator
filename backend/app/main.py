@@ -6,14 +6,16 @@ Main FastAPI Application Entrypoint
 import os
 import logging
 from contextlib import asynccontextmanager
-from fastapi import FastAPI, Depends
+from fastapi import FastAPI, Depends, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from backend.app.core.config import settings
-from backend.app.core.database import init_db, get_db, engine
+from backend.app.core.database import init_db, get_db
 from backend.app.api.v1.api import api_router
+from backend.app.api.v1.generations import generator, orchestrator
 
 logging.basicConfig(
     level=logging.INFO,
@@ -30,6 +32,23 @@ async def lifespan(app: FastAPI):
     try:
         init_db()
         logger.info("Database schema initialized and validated.")
+
+        # Seed initial studio designer account if not already present
+        from backend.app.core.database import SessionLocal
+        from backend.app.repositories.user_repository import UserRepository
+        db = SessionLocal()
+        try:
+            user_repo = UserRepository(db)
+            if not user_repo.get_by_email("maya@weave.studio"):
+                user_repo.create(
+                    email="maya@weave.studio",
+                    password="atelierstudio26",
+                    display_name="Maya Lin",
+                    role="designer"
+                )
+                logger.info("Seeded default studio designer account: maya@weave.studio")
+        finally:
+            db.close()
     except Exception as e:
         logger.error(f"Database initialization error: {e}")
 
@@ -100,12 +119,55 @@ def health_check(db: Session = Depends(get_db)):
 
     return {
         "status": "healthy" if db_status == "connected" else "degraded",
+        "project": settings.PROJECT_NAME,
+        "version": settings.VERSION,
         "database": db_status,
+        "device": generator.remote_status.get("device") if generator.remote_connected else generator.device,
+        "mock_mode": generator.mock_mode,
+        "inference_mode": generator.active_mode,
+        "remote_connected": generator.remote_connected,
+        "remote_inference_url": generator.remote_inference_url or None,
+        "remote_lora_loaded": bool(generator.remote_status.get("lora_loaded", False)) if generator.remote_connected else False,
+        "diffusers_available": generator.diffusers_available,
+        "llm_provider": orchestrator.active_provider,
         "checkpoints_present": {
             "fashion_lora": (settings.CHECKPOINTS_DIR / "final_fashion_lora" / "adapter_model.safetensors").exists(),
             "category_classifier": (settings.CHECKPOINTS_DIR / "classifier" / "fashion_classifier_best.pt").exists(),
+            "baseline_acgan": (settings.CHECKPOINTS_DIR / "baseline_acgan" / "acgan_baseline_final.pt").exists(),
         },
         "media_storage": str(settings.MEDIA_DIR),
+    }
+
+
+class RemoteInferencePayload(BaseModel):
+    url: str
+
+
+@app.post(f"{settings.API_V1_STR}/system/remote-inference")
+def connect_remote_inference(payload: RemoteInferencePayload):
+    """Connects local FastAPI backend to the user's Colab GPU model worker and uploads LoRA if needed."""
+    try:
+        info = generator.connect_remote(payload.url)
+        return {
+            "connected": True,
+            "inference_mode": generator.active_mode,
+            "remote_inference_url": generator.remote_inference_url,
+            "remote_status": info,
+        }
+    except Exception as exc:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Could not connect to Colab GPU server at '{payload.url}': {exc}",
+        )
+
+
+@app.delete(f"{settings.API_V1_STR}/system/remote-inference")
+def disconnect_remote_inference():
+    """Disconnects remote Colab GPU inference worker."""
+    generator.disconnect_remote()
+    return {
+        "connected": False,
+        "inference_mode": generator.active_mode,
     }
 
 

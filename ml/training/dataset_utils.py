@@ -58,13 +58,44 @@ ARTICLE_TYPE_TO_CATEGORY = {
     "Track Pants": "Pants",
     "Shorts": "Shorts",
     "Jumpsuit": "Jumpsuit",
-    "Rompers": "Jumpsuit"
+    "Rompers": "Jumpsuit",
 }
+
+
+def map_article_type_to_category(article_type: str) -> Optional[str]:
+    """Maps dataset articleType to one of the 12 Weave categories, or None if out-of-taxonomy."""
+    return ARTICLE_TYPE_TO_CATEGORY.get((article_type or "").strip())
+
+
+def stratified_train_val_split(
+    items: List[Dict[str, Any]],
+    val_split: float = 0.2,
+    seed: int = 42,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Performs per-category stratified train/validation split to preserve all 12 classes."""
+    rng = random.Random(seed)
+    by_cat: Dict[int, List[Dict[str, Any]]] = {}
+    for item in items:
+        by_cat.setdefault(int(item["category_idx"]), []).append(item)
+
+    train_items: List[Dict[str, Any]] = []
+    val_items: List[Dict[str, Any]] = []
+    for cat_idx in sorted(by_cat):
+        bucket = list(by_cat[cat_idx])
+        rng.shuffle(bucket)
+        n_val = max(1, int(round(len(bucket) * val_split))) if len(bucket) > 1 else 0
+        val_items.extend(bucket[:n_val])
+        train_items.extend(bucket[n_val:])
+
+    rng.shuffle(train_items)
+    rng.shuffle(val_items)
+    return train_items, val_items
+
 
 class FashionDiffusionDataset(Dataset):
     """
     Dataset for Stable Diffusion 1.5 LoRA training.
-    Loads real fashion photographs from Hugging Face or local directories.
+    Loads real fashion photographs from Hugging Face or local directories with stratified balancing.
     """
     def __init__(
         self,
@@ -73,22 +104,25 @@ class FashionDiffusionDataset(Dataset):
         size: int = 512,
         center_crop: bool = True,
         use_real_hf_dataset: bool = True,
-        max_samples: Optional[int] = 2000,
+        max_samples: Optional[int] = 6000,
+        caption_dropout: float = 0.0,
+        seed: int = 42,
     ):
         self.tokenizer = tokenizer
         self.size = size
+        self.caption_dropout = max(0.0, min(1.0, float(caption_dropout)))
         self.items: List[Dict[str, Any]] = []
 
         # Image preprocessing for Diffusion (values in [-1, 1])
         crop_fn = transforms.CenterCrop(size) if center_crop else transforms.RandomCrop(size)
         self.image_transforms = transforms.Compose([
-            transforms.Resize(size, interpolation=transforms.InterpolationMode.BILINEAR),
+            transforms.Resize(size, interpolation=transforms.InterpolationMode.BICUBIC),
             crop_fn,
             transforms.ToTensor(),
-            transforms.Normalize([0.5, 0.5, 0.5], [0.5, 0.5, 0.5])
+            transforms.Normalize([0.5, 0.5, 0.5], [0.5, 0.5, 0.5]),
         ])
 
-        # Priority 1: User's local dataset (e.g. uploaded Fashion-Gen in Google Drive)
+        # Priority 1: User's local dataset (e.g. high-res curated dataset in Google Drive)
         if data_dir and os.path.exists(data_dir):
             print(f"[Dataset] Loading from local directory: {data_dir}")
             self._load_from_directory(data_dir)
@@ -99,29 +133,39 @@ class FashionDiffusionDataset(Dataset):
                 print("[Dataset] Loading REAL fashion photographs from Hugging Face: ashraq/fashion-product-images-small...")
                 from datasets import load_dataset
                 hf_ds = load_dataset("ashraq/fashion-product-images-small", split="train")
-                print(f"[Dataset] Downloaded {len(hf_ds)} real fashion products. Filtering for Apparel...")
+                print(f"[Dataset] Downloaded {len(hf_ds)} real fashion products. Filtering mapped Apparel across {len(FASHION_CATEGORIES)} classes...")
 
-                count = 0
+                buckets: Dict[str, List[Dict[str, Any]]] = {cat: [] for cat in FASHION_CATEGORIES}
                 for row in hf_ds:
-                    # Filter for real clothing apparel
-                    if row.get("masterCategory") == "Apparel":
-                        art = row.get("articleType", "")
-                        cat = ARTICLE_TYPE_TO_CATEGORY.get(art, "Top")
-                        col = row.get("baseColour", "")
-                        name = row.get("productDisplayName", f"{col} {cat}")
-                        
-                        prompt = f"a high-end designer {col.lower()} {name.lower()}, studio fashion photography, neutral background"
-                        self.items.append({
-                            "pil_image": row["image"],
-                            "text": prompt,
-                            "category_idx": CATEGORY_TO_IDX[cat],
-                            "category": cat
-                        })
-                        count += 1
-                        if max_samples and count >= max_samples:
-                            break
+                    if row.get("masterCategory") != "Apparel":
+                        continue
+                    cat = map_article_type_to_category(row.get("articleType", ""))
+                    if cat is None or row.get("image") is None:
+                        continue
+                    col = (row.get("baseColour") or "").strip()
+                    name = (row.get("productDisplayName") or f"{col} {cat}").strip()
+                    usage = (row.get("usage") or "").strip()
+                    usage_part = f", {usage.lower()} style" if usage else ""
+                    prompt = f"{col.lower()} {name.lower()}, {cat.lower()}{usage_part}, studio garment photography, neutral background".strip(", ")
+                    buckets[cat].append({
+                        "pil_image": row["image"],
+                        "text": prompt,
+                        "category_idx": CATEGORY_TO_IDX[cat],
+                        "category": cat,
+                    })
 
-                print(f"[Dataset] Successfully loaded {len(self.items)} REAL fashion garments (Dresses, Jackets, Pants, Tops, etc.).")
+                rng = random.Random(seed)
+                for cat in FASHION_CATEGORIES:
+                    rng.shuffle(buckets[cat])
+
+                per_cat_cap = max(1, (max_samples // len(FASHION_CATEGORIES))) if max_samples else None
+                for cat in FASHION_CATEGORIES:
+                    selected = buckets[cat][:per_cat_cap] if per_cat_cap else buckets[cat]
+                    self.items.extend(selected)
+                rng.shuffle(self.items)
+
+                counts = {cat: len(buckets[cat][:per_cat_cap] if per_cat_cap else buckets[cat]) for cat in FASHION_CATEGORIES}
+                print(f"[Dataset] Loaded {len(self.items)} stratified fashion garments: {counts}")
             except Exception as e:
                 print(f"[Dataset Warning] Could not load Hugging Face dataset: {e}")
 
@@ -197,15 +241,16 @@ class FashionDiffusionDataset(Dataset):
 
         pixel_values = self.image_transforms(image)
 
+        caption_text = "" if (self.caption_dropout > 0.0 and random.random() < self.caption_dropout) else item["text"]
         result: Dict[str, Any] = {
             "pixel_values": pixel_values,
             "category_idx": torch.tensor(item["category_idx"], dtype=torch.long),
-            "text": item["text"]
+            "text": caption_text,
         }
 
         if self.tokenizer is not None:
             inputs = self.tokenizer(
-                item["text"],
+                caption_text,
                 max_length=self.tokenizer.model_max_length,
                 padding="max_length",
                 truncation=True,
@@ -217,24 +262,32 @@ class FashionDiffusionDataset(Dataset):
 
 
 class FashionClassifierDataset(Dataset):
-    """Dataset for training Category Classifier on real fashion images."""
-    def __init__(self, base_dataset: FashionDiffusionDataset, is_train: bool = True):
-        self.items = base_dataset.items
-        self.transform = transforms.Compose([
-            transforms.Resize(224),
-            transforms.CenterCrop(224) if not is_train else transforms.RandomCrop(224),
-            transforms.RandomHorizontalFlip() if is_train else transforms.Lambda(lambda x: x),
-            transforms.ToTensor(),
-            transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225])
-        ])
+    """Dataset for training/evaluating the Category Consistency Classifier on real fashion images."""
+    def __init__(self, items_or_dataset: Any, is_train: bool = True):
+        self.items = items_or_dataset.items if hasattr(items_or_dataset, "items") else list(items_or_dataset)
+        if is_train:
+            self.transform = transforms.Compose([
+                transforms.RandomResizedCrop(224, scale=(0.75, 1.0)),
+                transforms.RandomHorizontalFlip(),
+                transforms.ColorJitter(brightness=0.15, contrast=0.15, saturation=0.15, hue=0.03),
+                transforms.ToTensor(),
+                transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]),
+            ])
+        else:
+            self.transform = transforms.Compose([
+                transforms.Resize(256),
+                transforms.CenterCrop(224),
+                transforms.ToTensor(),
+                transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]),
+            ])
 
     def __len__(self) -> int:
         return len(self.items)
 
     def __getitem__(self, idx: int) -> Tuple[torch.Tensor, int]:
         item = self.items[idx]
-        if "pil_image" in item:
+        if "pil_image" in item and item["pil_image"] is not None:
             img = item["pil_image"].convert("RGB")
         else:
             img = Image.open(item["image_path"]).convert("RGB")
-        return self.transform(img), item["category_idx"]
+        return self.transform(img), int(item["category_idx"])

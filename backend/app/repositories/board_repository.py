@@ -4,8 +4,9 @@ Handles database access for moodboards and board items.
 """
 
 from typing import List, Optional
-from sqlalchemy.orm import Session, joinedload
+from sqlalchemy.orm import Session, joinedload, selectinload
 from backend.app.models.models import Board, BoardItem, ConceptImage
+
 
 class BoardRepository:
     def __init__(self, db: Session):
@@ -22,7 +23,7 @@ class BoardRepository:
         return (
             self.db.query(Board)
             .options(
-                joinedload(Board.items)
+                selectinload(Board.items)
                 .joinedload(BoardItem.concept_image)
                 .joinedload(ConceptImage.score)
             )
@@ -33,10 +34,27 @@ class BoardRepository:
     def list_by_owner(self, owner_id: str) -> List[Board]:
         return (
             self.db.query(Board)
-            .options(joinedload(Board.items))
+            .options(selectinload(Board.items))
             .filter(Board.owner_id == owner_id)
             .order_by(Board.created_at.desc())
             .all()
+        )
+
+    def update_title(self, board_id: str, title: str) -> Optional[Board]:
+        board = self.db.query(Board).filter(Board.id == board_id).first()
+        if not board:
+            return None
+        board.title = title
+        self.db.commit()
+        self.db.refresh(board)
+        return board
+
+    def get_item_with_concept(self, board_id: str, item_id: str) -> Optional[BoardItem]:
+        return (
+            self.db.query(BoardItem)
+            .options(joinedload(BoardItem.concept_image).joinedload(ConceptImage.score))
+            .filter(BoardItem.id == item_id, BoardItem.board_id == board_id)
+            .first()
         )
 
     def add_item(
@@ -56,17 +74,21 @@ class BoardRepository:
         )
         self.db.add(item)
         self.db.commit()
-        self.db.refresh(item)
-        return item
+        return self.get_item_with_concept(board_id, item.id) or item
 
     def update_item(
         self,
+        board_id: str,
         item_id: str,
         position_x: Optional[float] = None,
         position_y: Optional[float] = None,
         annotation: Optional[str] = None
     ) -> Optional[BoardItem]:
-        item = self.db.query(BoardItem).filter(BoardItem.id == item_id).first()
+        item = (
+            self.db.query(BoardItem)
+            .filter(BoardItem.id == item_id, BoardItem.board_id == board_id)
+            .first()
+        )
         if not item:
             return None
         if position_x is not None:
@@ -76,11 +98,14 @@ class BoardRepository:
         if annotation is not None:
             item.annotation = annotation
         self.db.commit()
-        self.db.refresh(item)
-        return item
+        return self.get_item_with_concept(board_id, item_id)
 
-    def delete_item(self, item_id: str) -> bool:
-        item = self.db.query(BoardItem).filter(BoardItem.id == item_id).first()
+    def delete_item(self, board_id: str, item_id: str) -> bool:
+        item = (
+            self.db.query(BoardItem)
+            .filter(BoardItem.id == item_id, BoardItem.board_id == board_id)
+            .first()
+        )
         if item:
             self.db.delete(item)
             self.db.commit()

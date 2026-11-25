@@ -1,0 +1,17 @@
+__pycache__
+*.pyc
+*.pyo
+*.pyd
+.Python
+env/
+venv/
+.venv/
+*.sqlite3
+weave_dev.db*
+.pytest_cache/
+.coverage
+htmlcov/
+media/uploads/*
+media/generations/*
+media/exports/*
+
