@@ -580,7 +580,17 @@ class GenerationService:
         else:
             core_subject = attr_phrase
 
-        color_cue = f"solid {color} colorway, " if color else ""
+        is_patterned = any(
+            p in core_subject.lower()
+            for p in (
+                "floral", "print", "pattern", "striped", "plaid", "checkered",
+                "polka", "embroidered", "graphic", "tie-dye", "botanical", "hawaiian"
+            )
+        )
+        if is_patterned:
+            color_cue = f"{color} palette, " if color else ""
+        else:
+            color_cue = f"solid {color} colorway, " if color else ""
         sleeveless_cue = "sleeveless with open armholes, " if "sleeveless" in core_subject.lower() else ""
         extra_neg_prefix = (", ".join(exclusions) + ", ") if exclusions else ""
 
@@ -1390,82 +1400,26 @@ class GenerationService:
         structured_brief: Dict[str, Any],
         seed: Optional[int] = None,
     ) -> Tuple[Image.Image, int]:
-        """Refines sleeves via Colab/Diffusers inpainting when live, with deterministic procedural fallback offline."""
+        """Refines sleeves via diffusion img2img variations / inpaint with calibrated strength."""
         current_seed = seed if seed is not None else random.randint(1000, 999999)
         base = base_image.convert("RGB").resize((512, 512), Image.Resampling.BICUBIC)
-        if self.remote_connected and not settings.USE_MOCK_DIFFUSION:
-            mask = self.build_region_mask("sleeves", size=(512, 512), base_image=base, instruction=instruction)
-            return self.inpaint(base, mask, instruction, structured_brief, seed=current_seed, strength=1.0)
-        arr = np.asarray(base, dtype=np.float32)
-        lower = instruction.lower()
 
-        wants_sleeveless = any(
-            phrase in lower
-            for phrase in ("sleeveless", "no sleeve", "no sleeves", "without sleeve", "without sleeves", "remove sleeve", "remove sleeves")
-        )
-        wants_full_sleeves = any(
-            phrase in lower
-            for phrase in ("full sleeve", "full-length", "long sleeve", "longer sleeve", "add full", "elongated")
-        )
-
-        cx, ax0, ax1 = self._estimate_subject_arm_bounds(base)
-        bg = np.vstack([
-            arr[0:18, :, :].reshape(-1, 3),
-            arr[:, 0:18, :].reshape(-1, 3),
-            arr[:, -18:, :].reshape(-1, 3),
-        ])
-        bg_rgb = tuple(int(c) for c in np.median(bg, axis=0))
-
-        skin = (218, 168, 140)
-        r, g, b = arr[:, :, 0], arr[:, :, 1], arr[:, :, 2]
-        skin_candidates = (
-            (r > 95) & (g > 55) & (b > 40)
-            & (r > g) & (g > b)
-            & ((r - g) >= 15) & ((r - b) >= 22)
-        )
-        if int(skin_candidates.sum()) > 500:
-            skin = tuple(int(c) for c in np.median(arr[skin_candidates], axis=0))
-
-        draw_base = base.copy()
-        draw = ImageDraw.Draw(draw_base)
-        garment_color = tuple(int(c) for c in np.asarray(base)[210:270, 225:287].mean(axis=(0, 1)))
-
-        if wants_sleeveless:
-            lane_mask = Image.new("L", (512, 512), 0)
-            lane_draw = ImageDraw.Draw(lane_mask)
-            lane_draw.polygon(
-                [(max(44, ax0 - 118), 112), (ax0 - 42, 112),
-                 (ax0 - 34, 390), (max(44, ax0 - 138), 390)],
-                fill=255,
+        # 1. Neural diffusion refinement (Colab GPU or local Diffusers)
+        if (self.remote_connected and not settings.USE_MOCK_DIFFUSION) or (not self.mock_mode and self.diffusers_available):
+            variations = self.generate_variations(
+                base_image=base,
+                strength=0.68,
+                count=1,
+                structured_brief=structured_brief,
+                prompt_instruction=f"{instruction}, seamless natural tailored sleeves matching garment fabric texture and color",
+                seed=current_seed,
             )
-            lane_draw.polygon(
-                [(ax1 + 42, 112), (min(468, ax1 + 118), 112),
-                 (min(468, ax1 + 138), 390), (ax1 + 34, 390)],
-                fill=255,
-            )
-            lane_mask = lane_mask.filter(ImageFilter.GaussianBlur(radius=7))
+            if variations:
+                return variations[0]
 
-            background = Image.new("RGB", (512, 512), bg_rgb)
-            out = Image.composite(background, base, lane_mask)
-
-            # Restore naturally detected skin pixels inside the arm lanes.
-            skin_mask = (
-                (r > 95) & (g > 55) & (b > 40)
-                & (r > g) & (g > b)
-                & ((r - g) >= 15) & ((r - b) >= 22)
-            )
-            skin_layer = Image.fromarray((skin_mask.astype(np.uint8) * 255), mode="L")
-            skin_layer = ImageChops.multiply(skin_layer, lane_mask)
-            out = Image.composite(base, out, skin_layer)
-            draw_base = out
-        elif wants_full_sleeves:
-            draw.polygon([(ax0 - 78, 128), (ax0 - 18, 128), (ax0 - 58, 390), (ax0 - 118, 390)], fill=garment_color)
-            draw.polygon([(ax1 + 18, 128), (ax1 + 78, 128), (ax1 + 118, 390), (ax1 + 58, 390)], fill=garment_color)
-        else:
-            mask = self.build_region_mask("sleeves", size=(512, 512), base_image=base, instruction=instruction)
-            return self._inpaint_procedural(base, mask, instruction, structured_brief, current_seed)
-
-        return draw_base, current_seed
+        # 2. Local Fallback without drawing harsh solid polygons across chest
+        mask = self.build_region_mask("sleeves", size=(512, 512), base_image=base, instruction=instruction)
+        return self._inpaint_procedural(base, mask, instruction, structured_brief, current_seed)
 
     def _resolve_color_palette(
         self,

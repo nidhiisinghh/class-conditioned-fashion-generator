@@ -428,7 +428,7 @@ async def submit_feedback(
             if target_region in ("borders", "embroidery", "detail"):
                 calibrated_strength = 0.34
             elif target_region in ("sleeves", "collar", "neckline", "hem"):
-                calibrated_strength = 0.42
+                calibrated_strength = 0.65
         if target_region == "full" and (
             any(e in {"sleeve", "sleeves"} for e in updated_brief.get("negative_constraints", []))
             or any(w in payload.feedback_text.lower() for w in ("sleeve", "sleeves"))
