@@ -162,9 +162,47 @@ export const SpatialFashionStage: React.FC<SpatialFashionStageProps> = ({
     accentLightRef.current = accentLight;
     scene.add(accentLight);
 
-    // 5. Build Haute Couture Sculptural Mannequin
+    // 5. Build Architectural Atelier Hanging Rail & Luxury Suspended Dress (No Mannequin)
+    // Background Architectural Clothes Rail & Ceiling Suspension Cables
+    const railGroup = new THREE.Group();
+    const railMat = new THREE.MeshStandardMaterial({
+      color: 0xd4af37, // Champagne gold / brushed brass
+      metalness: 0.9,
+      roughness: 0.2,
+    });
+    const railGeom = new THREE.CylinderGeometry(0.016, 0.016, 4.4, 32);
+    const railMesh = new THREE.Mesh(railGeom, railMat);
+    railMesh.rotation.z = Math.PI / 2;
+    railMesh.position.set(0, 1.58, 0);
+    railGroup.add(railMesh);
+
+    // Rail end finials
+    const finialGeom = new THREE.SphereGeometry(0.035, 24, 24);
+    const leftFinial = new THREE.Mesh(finialGeom, railMat);
+    leftFinial.position.set(-2.2, 1.58, 0);
+    const rightFinial = new THREE.Mesh(finialGeom, railMat);
+    rightFinial.position.set(2.2, 1.58, 0);
+    railGroup.add(leftFinial);
+    railGroup.add(rightFinial);
+
+    // Ceiling suspension cables
+    const cableMat = new THREE.MeshStandardMaterial({
+      color: 0x8e8275,
+      metalness: 0.85,
+      roughness: 0.35,
+    });
+    const cableGeom = new THREE.CylinderGeometry(0.003, 0.003, 2.8, 8);
+    const leftCable = new THREE.Mesh(cableGeom, cableMat);
+    leftCable.position.set(-1.45, 2.9, 0);
+    const rightCable = new THREE.Mesh(cableGeom, cableMat);
+    rightCable.position.set(1.45, 2.9, 0);
+    railGroup.add(leftCable);
+    railGroup.add(rightCable);
+    scene.add(railGroup);
+
+    // Interactive Garment Group (Suspended Hanger + Draped Dress)
     const garmentGroup = new THREE.Group();
-    garmentGroup.position.y = 0.28;
+    garmentGroup.position.set(0, 0.08, 0);
     garmentGroupRef.current = garmentGroup;
     scene.add(garmentGroup);
 
@@ -191,61 +229,242 @@ export const SpatialFashionStage: React.FC<SpatialFashionStageProps> = ({
     });
     wireframeMaterialRef.current = wireMaterial;
 
-    // Torso / Neck / Mannequin Curves
-    const torsoCurvePoints: THREE.Vector2[] = [
-      new THREE.Vector2(0.00, 1.45),
-      new THREE.Vector2(0.12, 1.42),
-      new THREE.Vector2(0.13, 1.25), // Neck
-      new THREE.Vector2(0.38, 1.18), // Shoulders
-      new THREE.Vector2(0.42, 1.08), // Upper chest
-      new THREE.Vector2(0.35, 0.75), // Ribcage
-      new THREE.Vector2(0.26, 0.45), // Cinched waist
-      new THREE.Vector2(0.36, 0.15), // Hip curve
-      new THREE.Vector2(0.44, -0.25), // Upper drape
-      new THREE.Vector2(0.52, -0.75), // Flare
-      new THREE.Vector2(0.68, -1.35), // Sweep hem
-      new THREE.Vector2(0.00, -1.35),
-    ];
+    // --- Shared Atelier Luxury Hanger Components ---
+    // Curved brass hook over the rail (hangs over rail at y = 1.58)
+    const hookCurve = new THREE.CatmullRomCurve3([
+      new THREE.Vector3(0, 1.44, 0),
+      new THREE.Vector3(0, 1.53, 0),
+      new THREE.Vector3(0.028, 1.595, 0),
+      new THREE.Vector3(0.0, 1.62, 0),
+      new THREE.Vector3(-0.028, 1.595, 0),
+      new THREE.Vector3(-0.035, 1.55, 0),
+    ]);
+    const hookGeom = new THREE.TubeGeometry(hookCurve, 32, 0.008, 12, false);
+    const brassMat = new THREE.MeshStandardMaterial({
+      color: 0xd4af37,
+      metalness: 0.92,
+      roughness: 0.18,
+    });
 
-    const latheGeom = new THREE.LatheGeometry(torsoCurvePoints, 48);
-    const garmentMesh = new THREE.Mesh(latheGeom, mainMaterial);
+    // Contoured dark espresso walnut hanger shoulders
+    const hangerCurve = new THREE.CatmullRomCurve3([
+      new THREE.Vector3(-0.52, 1.25, 0),
+      new THREE.Vector3(-0.32, 1.35, 0),
+      new THREE.Vector3(0, 1.44, 0),
+      new THREE.Vector3(0.32, 1.35, 0),
+      new THREE.Vector3(0.52, 1.25, 0),
+    ]);
+    const hangerGeom = new THREE.TubeGeometry(hangerCurve, 48, 0.02, 16, false);
+    const woodMat = new THREE.MeshStandardMaterial({
+      color: 0x221711, // Dark walnut wood
+      roughness: 0.55,
+      metalness: 0.1,
+    });
+
+    // Hanger crossbar
+    const crossbarCurve = new THREE.CatmullRomCurve3([
+      new THREE.Vector3(-0.46, 1.23, 0),
+      new THREE.Vector3(0.46, 1.23, 0),
+    ]);
+    const crossbarGeom = new THREE.TubeGeometry(crossbarCurve, 20, 0.007, 12, false);
+
+    // Center Hanger Added to Interactive Hero Group
+    const heroHookMesh = new THREE.Mesh(hookGeom, brassMat);
+    const heroHangerMesh = new THREE.Mesh(hangerGeom, woodMat);
+    const heroCrossbarMesh = new THREE.Mesh(crossbarGeom, woodMat);
+    garmentGroup.add(heroHookMesh);
+    garmentGroup.add(heroHangerMesh);
+    garmentGroup.add(heroCrossbarMesh);
+
+    // --- Center Hero Hollow Draped Gown (Interactive) ---
+    const dressHeight = 2.65;
+    const dressGeom = new THREE.CylinderGeometry(1.0, 1.0, dressHeight, 64, 48, true);
+    const heroPos = dressGeom.attributes.position;
+    for (let i = 0; i < heroPos.count; i++) {
+      const origX = heroPos.getX(i);
+      const origY = heroPos.getY(i);
+      const origZ = heroPos.getZ(i);
+
+      const normY = (origY + dressHeight / 2) / dressHeight;
+      const angle = Math.atan2(origZ, origX);
+
+      let radiusX = 0.50 * normY + 0.62 * Math.pow(1 - normY, 1.4);
+      let radiusZ = 0.09 * normY + 0.32 * Math.pow(1 - normY, 1.2);
+
+      const waistFactor = Math.exp(-Math.pow((normY - 0.66) / 0.22, 2));
+      radiusX -= 0.18 * waistFactor;
+      radiusZ -= 0.05 * waistFactor;
+
+      const pleatWave =
+        Math.sin(angle * 7) * 0.045 * (1 - normY * 0.75) +
+        Math.cos(angle * 4 + normY * 3.5) * 0.025 * (1 - normY * 0.5);
+
+      let finalX = (radiusX + pleatWave) * Math.cos(angle);
+      let finalZ = (radiusZ + pleatWave) * Math.sin(angle);
+      let finalY = origY - 0.05;
+
+      if (normY > 0.82 && Math.sin(angle) > 0.3) {
+        finalY -= (normY - 0.82) * 1.1 * Math.sin(angle);
+      }
+      heroPos.setXYZ(i, finalX, finalY, finalZ);
+    }
+    dressGeom.computeVertexNormals();
+
+    const garmentMesh = new THREE.Mesh(dressGeom, mainMaterial);
     garmentMesh.name = "garmentMesh";
     garmentGroup.add(garmentMesh);
 
-    // Secondary Fluid Drape Ribbon Sashes (Architectural spiral)
+    // Center Gold Silk Bias Drape Ribbon
     const spiralCurve = new THREE.CatmullRomCurve3([
-      new THREE.Vector3(-0.42, 1.05, 0.12),
-      new THREE.Vector3(-0.25, 0.65, 0.32),
-      new THREE.Vector3(0.05, 0.35, 0.34),
-      new THREE.Vector3(0.32, 0.12, 0.22),
-      new THREE.Vector3(0.45, -0.35, 0.15),
-      new THREE.Vector3(0.35, -0.95, -0.12),
-      new THREE.Vector3(0.15, -1.35, 0.18),
+      new THREE.Vector3(-0.35, 0.85, 0.12),
+      new THREE.Vector3(-0.20, 0.55, 0.16),
+      new THREE.Vector3(0.08, 0.38, 0.18),
+      new THREE.Vector3(0.28, 0.15, 0.14),
+      new THREE.Vector3(0.38, -0.32, 0.12),
+      new THREE.Vector3(0.28, -0.85, -0.06),
+      new THREE.Vector3(0.12, -1.35, 0.14),
     ]);
-    const ribbonGeom = new THREE.TubeGeometry(spiralCurve, 72, 0.055, 12, false);
+    const ribbonGeom = new THREE.TubeGeometry(spiralCurve, 72, 0.04, 12, false);
     const ribbonMaterial = new THREE.MeshPhysicalMaterial({
-      color: new THREE.Color(0xd4af37), // Antique gold/champagne trim
-      metalness: 0.75,
+      color: new THREE.Color(0xd4af37),
+      metalness: 0.8,
       roughness: 0.2,
       clearcoat: 0.9,
     });
     const ribbonMesh = new THREE.Mesh(ribbonGeom, ribbonMaterial);
     garmentGroup.add(ribbonMesh);
 
-    // Architectural Stand Base
-    const standGeom = new THREE.CylinderGeometry(0.025, 0.025, 0.8, 16);
-    const baseGeom = new THREE.CylinderGeometry(0.32, 0.35, 0.04, 32);
-    const metalMat = new THREE.MeshStandardMaterial({
-      color: 0x242428,
-      metalness: 0.85,
-      roughness: 0.25,
+    // --- Flanking Wardrobe Capsule Garments Along the Rail ---
+    // Geometry 2: Tailored Trench / Architectural Outerwear (Straight, structured silhouette)
+    const trenchGeom = new THREE.CylinderGeometry(1.0, 1.0, 2.5, 48, 36, true);
+    const trenchPos = trenchGeom.attributes.position;
+    for (let i = 0; i < trenchPos.count; i++) {
+      const origX = trenchPos.getX(i);
+      const origY = trenchPos.getY(i);
+      const origZ = trenchPos.getZ(i);
+      const normY = (origY + 1.25) / 2.5;
+      const angle = Math.atan2(origZ, origX);
+
+      let radiusX = 0.53 * normY + 0.48 * (1 - normY);
+      let radiusZ = 0.11 * normY + 0.24 * (1 - normY);
+
+      // Belt cinching
+      const beltFactor = Math.exp(-Math.pow((normY - 0.55) / 0.12, 2));
+      radiusX -= 0.12 * beltFactor;
+      radiusZ -= 0.04 * beltFactor;
+
+      const seamCrease = Math.sin(angle * 4) * 0.02 * (1 - normY * 0.4);
+      let finalX = (radiusX + seamCrease) * Math.cos(angle);
+      let finalZ = (radiusZ + seamCrease) * Math.sin(angle);
+      let finalY = origY - 0.08;
+
+      if (normY > 0.84 && Math.sin(angle) > 0.4) {
+        finalY -= (normY - 0.84) * 0.8 * Math.sin(angle);
+      }
+      trenchPos.setXYZ(i, finalX, finalY, finalZ);
+    }
+    trenchGeom.computeVertexNormals();
+
+    // Geometry 3: Fluid Bias-Cut Slip Dress (Sleek, delicate column silhouette)
+    const slipGeom = new THREE.CylinderGeometry(1.0, 1.0, 2.45, 48, 36, true);
+    const slipPos = slipGeom.attributes.position;
+    for (let i = 0; i < slipPos.count; i++) {
+      const origX = slipPos.getX(i);
+      const origY = slipPos.getY(i);
+      const origZ = slipPos.getZ(i);
+      const normY = (origY + 1.225) / 2.45;
+      const angle = Math.atan2(origZ, origX);
+
+      let radiusX = 0.44 * normY + 0.48 * Math.pow(1 - normY, 1.3);
+      let radiusZ = 0.08 * normY + 0.22 * Math.pow(1 - normY, 1.1);
+
+      const subtleRipple = Math.sin(angle * 5 + normY * 3) * 0.025;
+      let finalX = (radiusX + subtleRipple) * Math.cos(angle);
+      let finalZ = (radiusZ + subtleRipple) * Math.sin(angle);
+      let finalY = origY - 0.04;
+
+      if (normY > 0.86 && Math.sin(angle) > 0.3) {
+        finalY -= (normY - 0.86) * 1.2 * Math.sin(angle);
+      }
+      slipPos.setXYZ(i, finalX, finalY, finalZ);
+    }
+    slipGeom.computeVertexNormals();
+
+    // Flanking Garment Materials
+    const cocoaTrenchMat = new THREE.MeshPhysicalMaterial({
+      color: 0x5e4537, // Muted raw linen cocoa
+      roughness: 0.72,
+      metalness: 0.08,
+      clearcoat: 0.15,
+      side: THREE.DoubleSide,
     });
-    const standMesh = new THREE.Mesh(standGeom, metalMat);
-    standMesh.position.y = -1.65;
-    const baseMesh = new THREE.Mesh(baseGeom, metalMat);
-    baseMesh.position.y = -2.05;
-    garmentGroup.add(standMesh);
-    garmentGroup.add(baseMesh);
+    const obsidianSuitMat = new THREE.MeshPhysicalMaterial({
+      color: 0x18181c, // Obsidian tailored wool
+      roughness: 0.48,
+      metalness: 0.22,
+      clearcoat: 0.35,
+      side: THREE.DoubleSide,
+    });
+    const champagneSlipMat = new THREE.MeshPhysicalMaterial({
+      color: 0xd6c6b2, // Champagne ivory fluid silk
+      roughness: 0.28,
+      metalness: 0.18,
+      clearcoat: 0.8,
+      sheen: 0.9,
+      sheenColor: new THREE.Color(0xffeedd),
+      transmission: 0.15,
+      side: THREE.DoubleSide,
+    });
+    const plumCoutureMat = new THREE.MeshPhysicalMaterial({
+      color: 0x361622, // Midnight plum / deep blackberry velvet
+      roughness: 0.65,
+      metalness: 0.12,
+      clearcoat: 0.45,
+      sheen: 0.8,
+      sheenColor: new THREE.Color(0x8a2be2),
+      side: THREE.DoubleSide,
+    });
+
+    // Populate Rack Capsule Items
+    interface CapsuleItem {
+      group: THREE.Group;
+      baseX: number;
+      baseY: number;
+      swayPhase: number;
+    }
+    const capsuleItems: CapsuleItem[] = [];
+
+    const rackConfigs = [
+      { x: -1.55, geom: trenchGeom, mat: cocoaTrenchMat, phase: 0.8 },
+      { x: -0.78, geom: slipGeom, mat: obsidianSuitMat, phase: 1.6 },
+      { x: 0.78, geom: slipGeom, mat: champagneSlipMat, phase: 2.4 },
+      { x: 1.55, geom: trenchGeom, mat: plumCoutureMat, phase: 3.2 },
+    ];
+
+    rackConfigs.forEach((cfg) => {
+      const itemGroup = new THREE.Group();
+      itemGroup.position.set(cfg.x, 0.08, -0.06);
+
+      // Hanger Hook, Shoulder, Crossbar
+      const itemHook = new THREE.Mesh(hookGeom, brassMat);
+      const itemHanger = new THREE.Mesh(hangerGeom, woodMat);
+      const itemCrossbar = new THREE.Mesh(crossbarGeom, woodMat);
+      itemGroup.add(itemHook);
+      itemGroup.add(itemHanger);
+      itemGroup.add(itemCrossbar);
+
+      // Hanging Draped Mesh
+      const garmentPiece = new THREE.Mesh(cfg.geom, cfg.mat);
+      itemGroup.add(garmentPiece);
+
+      scene.add(itemGroup);
+      capsuleItems.push({
+        group: itemGroup,
+        baseX: cfg.x,
+        baseY: 0.08,
+        swayPhase: cfg.phase,
+      });
+    });
 
     // 6. Atelier Dust Floating Particles
     const particleCount = 120;
@@ -301,9 +520,16 @@ export const SpatialFashionStage: React.FC<SpatialFashionStageProps> = ({
       if (garmentGroupRef.current) {
         garmentGroupRef.current.rotation.x = mouseCurrentRotation.current.x;
         garmentGroupRef.current.rotation.y = mouseCurrentRotation.current.y;
-        // Breathing vertical gentle float
-        garmentGroupRef.current.position.y = Math.sin(elapsed * 1.5) * 0.035;
+        // Breathing vertical gentle float + subtle hanging fabric sway
+        garmentGroupRef.current.position.y = 0.08 + Math.sin(elapsed * 1.5) * 0.02;
+        garmentGroupRef.current.rotation.z = Math.sin(elapsed * 1.1) * 0.012;
       }
+
+      // Gentle ambient breathing / airflow sway for the whole rack capsule
+      capsuleItems.forEach((item) => {
+        item.group.rotation.z = Math.sin(elapsed * 1.05 + item.swayPhase) * 0.013;
+        item.group.position.y = item.baseY + Math.sin(elapsed * 1.35 + item.swayPhase) * 0.015;
+      });
 
       // Slowly drift atmospheric atelier dust particles
       if (particlesRef.current) {
@@ -336,10 +562,27 @@ export const SpatialFashionStage: React.FC<SpatialFashionStageProps> = ({
       window.removeEventListener("resize", handleResize);
       cancelAnimationFrame(animationFrameId);
       renderer.dispose();
-      latheGeom.dispose();
+      railGeom.dispose();
+      finialGeom.dispose();
+      cableGeom.dispose();
+      hookGeom.dispose();
+      hangerGeom.dispose();
+      crossbarGeom.dispose();
+      dressGeom.dispose();
+      trenchGeom.dispose();
+      slipGeom.dispose();
       ribbonGeom.dispose();
       particleGeom.dispose();
       particleMat.dispose();
+      railMat.dispose();
+      brassMat.dispose();
+      woodMat.dispose();
+      cableMat.dispose();
+      cocoaTrenchMat.dispose();
+      obsidianSuitMat.dispose();
+      champagneSlipMat.dispose();
+      plumCoutureMat.dispose();
+      ribbonMaterial.dispose();
       mainMaterial.dispose();
       wireMaterial.dispose();
     };
