@@ -15,6 +15,8 @@ import {
   StylingFolioExportResponse,
   TokenResponse,
   TryOnResponse,
+  SavedLookItem,
+  SavedPromptChainItem,
   User,
 } from "@/types";
 
@@ -70,8 +72,14 @@ apiClient.interceptors.response.use(
               setAccessToken(res.data.access_token);
               return res.data.access_token;
             })
-            .catch(() => {
-              setAccessToken(null);
+            .catch((refreshErr: unknown) => {
+              if (
+                axios.isAxiosError(refreshErr) &&
+                (refreshErr.response?.status === 401 ||
+                  refreshErr.response?.status === 403)
+              ) {
+                setAccessToken(null);
+              }
               return null;
             })
             .finally(() => {
@@ -133,7 +141,7 @@ export const api = {
   },
 
   // Generations & Iterative Refinement
-  listGenerations: async (limit = 20): Promise<GenerationResponse[]> => {
+  listGenerations: async (limit = 200): Promise<GenerationResponse[]> => {
     const res = await apiClient.get<GenerationResponse[]>(
       `/generations?limit=${limit}`
     );
@@ -344,5 +352,49 @@ export const api = {
       }
     );
     return res.data;
+  },
+
+  // Saved Best Test Results
+  listSavedLooks: async (): Promise<SavedLookItem[]> => {
+    const res = await apiClient.get<SavedLookItem[]>("/saved-looks");
+    return res.data;
+  },
+
+  saveBestLook: async (
+    concept_image_id: string,
+    notes?: string
+  ): Promise<SavedLookItem> => {
+    const res = await apiClient.post<SavedLookItem>("/saved-looks", {
+      concept_image_id,
+      notes,
+    });
+    return res.data;
+  },
+
+  unsaveBestLook: async (concept_image_id: string): Promise<void> => {
+    await apiClient.delete(`/saved-looks/${concept_image_id}`);
+  },
+
+  // Saved Prompt Chains
+  listSavedPromptChains: async (): Promise<SavedPromptChainItem[]> => {
+    const res = await apiClient.get<SavedPromptChainItem[]>("/saved-prompt-chains");
+    return res.data;
+  },
+
+  savePromptChain: async (
+    generation_id: string,
+    concept_image_id?: string,
+    notes?: string
+  ): Promise<SavedPromptChainItem> => {
+    const res = await apiClient.post<SavedPromptChainItem>("/saved-prompt-chains", {
+      generation_id,
+      concept_image_id,
+      notes,
+    });
+    return res.data;
+  },
+
+  unsavePromptChain: async (root_or_chain_id: string): Promise<void> => {
+    await apiClient.delete(`/saved-prompt-chains/${root_or_chain_id}`);
   },
 };

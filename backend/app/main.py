@@ -155,6 +155,7 @@ def connect_remote_inference(payload: RemoteInferencePayload):
             "remote_status": info,
         }
     except Exception as exc:
+        logger.warning(f"Remote inference connection failed for '{payload.url}': {exc}")
         raise HTTPException(
             status_code=400,
             detail=f"Could not connect to Colab GPU server at '{payload.url}': {exc}",
@@ -171,6 +172,26 @@ def disconnect_remote_inference():
     }
 
 
+from fastapi import Request
+from fastapi.responses import JSONResponse
+
+
+@app.exception_handler(Exception)
+async def global_exception_handler(request: Request, exc: Exception):
+    logger.exception(f"Unhandled server exception on {request.method} {request.url.path}: {exc}")
+    return JSONResponse(
+        status_code=500,
+        content={"detail": f"Internal Server Error: {str(exc)}"},
+    )
+
+
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run("backend.app.main:app", host="0.0.0.0", port=8000, reload=True)
+    uvicorn.run(
+        "backend.app.main:app",
+        host="0.0.0.0",
+        port=8000,
+        reload=True,
+        reload_dirs=["backend/app"],
+        reload_excludes=["*.db*", "*.sqlite*", "*.wal", "*.shm", "media/*", "storage/*", "backend/media/*"],
+    )

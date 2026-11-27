@@ -2,7 +2,7 @@ import { NextResponse } from "next/server";
 import type { NextRequest } from "next/server";
 
 export function middleware(request: NextRequest) {
-  const { pathname, search } = request.nextUrl;
+  const { pathname, search, searchParams } = request.nextUrl;
   const refreshToken = request.cookies.get("weave_refresh_token")?.value;
 
   // Protected studio routes
@@ -17,9 +17,16 @@ export function middleware(request: NextRequest) {
     }
   }
 
-  // Auth pages: redirect already-logged-in users with active refresh cookie to dashboard
-  if ((pathname === "/login" || pathname === "/signup") && refreshToken) {
-    return NextResponse.redirect(new URL("/dashboard", request.url));
+  // Auth pages: clear stale cookie if reauth was requested, otherwise redirect active session to dashboard
+  if (pathname === "/login" || pathname === "/signup") {
+    if (searchParams.get("reauth") === "1") {
+      const res = NextResponse.next();
+      res.cookies.delete("weave_refresh_token");
+      return res;
+    }
+    if (refreshToken) {
+      return NextResponse.redirect(new URL("/dashboard", request.url));
+    }
   }
 
   return NextResponse.next();

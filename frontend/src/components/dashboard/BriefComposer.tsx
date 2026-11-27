@@ -41,6 +41,26 @@ const STARTER_PROMPTS = [
     text: "Relaxed muted cocoa linen trench coat with a belted waist for crisp city mornings",
   },
   {
+    label: "Obsidian Tailored Suit",
+    text: "Sharp tailored obsidian double-breasted pantsuit with peak lapels and wide-leg trousers",
+  },
+  {
+    label: "Emerald Velvet Gown",
+    text: "Sculptural emerald green velvet evening gown with an asymmetrical off-shoulder neckline",
+  },
+  {
+    label: "Ivory Organza Blouse",
+    text: "Minimalist warm ivory sheer silk organza blouse with exaggerated cuffs and clean high collar",
+  },
+  {
+    label: "Midnight Navy Blazer",
+    text: "Structured midnight navy wool blazer with gold sculptural buttons and cinched waistline",
+  },
+  {
+    label: "Terracotta Satin Slip",
+    text: "Fluid terracotta satin bias-cut slip dress with a delicate cowl neckline",
+  },
+  {
     label: "Test Smart Question",
     text: "Something breezy in warm ivory silk for a summer evening rooftop",
   },

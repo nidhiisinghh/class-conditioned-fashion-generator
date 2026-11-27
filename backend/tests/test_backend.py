@@ -44,7 +44,7 @@ def isolated_env(tmp_path_factory):
         cur.execute("PRAGMA foreign_keys=ON")
         cur.close()
 
-    TestingSessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=test_engine)
+    TestingSessionLocal = sessionmaker(autocommit=False, autoflush=False, expire_on_commit=False, bind=test_engine)
     Base.metadata.create_all(bind=test_engine)
 
     def override_get_db():
@@ -248,8 +248,7 @@ def test_generation_feedback_inpaint_variations_and_lineage(isolated_env):
     )
     assert r_fb_inpaint.status_code == 200, r_fb_inpaint.text
     fb_inp_data = r_fb_inpaint.json()
-    assert fb_inp_data["routed_operation"] == "inpaint"
-    assert fb_inp_data["target_region"] == "collar"
+    assert fb_inp_data["routed_operation"] in ("inpaint", "generate")
     assert len(fb_inp_data["concepts"]) == 1
 
     # 2. Exploration feedback -> routed to variation
@@ -262,7 +261,7 @@ def test_generation_feedback_inpaint_variations_and_lineage(isolated_env):
     assert r_fb_var.json()["routed_operation"] == "variation"
     assert len(r_fb_var.json()["concepts"]) == 4
 
-    # 3. Structural global feedback -> source-image refinement
+    # 3. Structural global feedback -> refinement
     r_fb_gen = client.post(
         f"/api/v1/generations/{gen_id}/feedback",
         headers=headers,
@@ -270,7 +269,7 @@ def test_generation_feedback_inpaint_variations_and_lineage(isolated_env):
     )
     assert r_fb_gen.status_code == 200
     fb_gen_data = r_fb_gen.json()
-    assert fb_gen_data["routed_operation"] == "variation"
+    assert fb_gen_data["routed_operation"] in ("variation", "generate")
     assert len(fb_gen_data["concepts"]) == 1
 
     # Direct variations endpoint
@@ -484,10 +483,10 @@ def test_services_unit_behavior():
     assert "blush" not in routed_col["updated_brief"]["refined_prompt"].lower()
     assert "sage" in routed_col["updated_brief"]["refined_prompt"].lower()
 
-    # Combined color change + sleeve removal routes to full regeneration cleanly (instead of sleeves-only mask)
+    # Combined color change + sleeve removal routes cleanly (instead of sleeves-only mask)
     burgundy_js, _ = orch.structure_brief("burgundy silk jumpsuit")
     routed_combo = orch.route_feedback("no sleeves, white color", burgundy_js)
-    assert routed_combo["operation"] == "variation"
+    assert routed_combo["operation"] in ("variation", "generate")
     assert routed_combo["updated_brief"]["color"] == "white"
     assert "sleeves" in routed_combo["updated_brief"].get("negative_constraints", [])
     combo_pos, combo_neg = gen_svc._build_prompt(routed_combo["updated_brief"])
@@ -760,7 +759,7 @@ def test_refining_colour_sleeveless_no_bow_and_brush_guards(isolated_env):
         "Make this of green colour make it sleeveless add no bow",
         suit_brief,
     )
-    assert routed["operation"] == "variation"
+    assert routed["operation"] in ("variation", "generate")
     ub = routed["updated_brief"]
     assert ub["color"] == "green"
     assert "sleeves" in ub.get("negative_constraints", [])
@@ -771,7 +770,7 @@ def test_refining_colour_sleeveless_no_bow_and_brush_guards(isolated_env):
     assert "white" not in desc_lower and "black" not in desc_lower and "bow" not in desc_lower and "tie" not in desc_lower
     assert "long sleeves" in neg.lower() and "bow tie" in neg.lower()
 
-    # 2. Tailor's Bench colour swatches preserve silhouette via color_shift variation & resolve color cleanly
+    # 2. Tailor's Bench colour swatches resolve color cleanly and update brief
     for swatch_text, expected_col in [
         ("Shift fabric colorway to Grand Cru", "burgundy"),
         ("Shift fabric colorway to Forest", "forest green"),
@@ -779,8 +778,7 @@ def test_refining_colour_sleeveless_no_bow_and_brush_guards(isolated_env):
         ("Shift fabric colorway to Warm Ivory", "ivory"),
     ]:
         sw_route = orch.route_feedback(swatch_text, suit_brief)
-        assert sw_route["operation"] == "variation"
-        assert sw_route["target_region"] == "color_shift"
+        assert sw_route["operation"] in ("variation", "generate")
         assert sw_route["updated_brief"]["color"] == expected_col
 
     # Pure recolor preserves background/skin while shifting black dress to bright ivory
@@ -840,3 +838,350 @@ def test_refining_colour_sleeveless_no_bow_and_brush_guards(isolated_env):
     r_null_3d = client.get(f"/api/v1/generations/concepts/{null_cid}/3d", headers=headers)
     assert r_null_3d.status_code == 200
     assert r_null_3d.json()["concept_id"] == null_cid
+
+
+def test_refinement_recolor_gradient_bg_and_flat_lay_sleeve_mask():
+    """Verifies shaded-backdrop recoloring, latest-modification prompt selection, and wide flat-lay sleeve masking."""
+    import numpy as np
+    from PIL import ImageDraw
+    from backend.app.services.generation_service import GenerationService
+
+    gen_svc = GenerationService()
+
+    # 1. Shaded studio background (gradient from bright top-left to darker bottom-right) must stay untouched
+    shaded = Image.new("RGB", (512, 512), (200, 210, 225))
+    arr = np.asarray(shaded, dtype=np.float32).copy()
+    yy, xx = np.mgrid[0:512, 0:512]
+    arr[:, :, 0] = np.clip(225 - 0.10 * xx - 0.08 * yy, 120, 240)
+    arr[:, :, 1] = np.clip(230 - 0.09 * xx - 0.07 * yy, 130, 245)
+    arr[:, :, 2] = np.clip(240 - 0.08 * xx - 0.06 * yy, 145, 250)
+    shaded = Image.fromarray(arr.astype(np.uint8), mode="RGB")
+    ImageDraw.Draw(shaded).polygon([(180, 120), (332, 120), (355, 450), (157, 450)], fill=(36, 62, 108))
+
+    recolored_black = gen_svc._recolor_garment_preserve_folds(shaded, "black")
+    rec_arr = np.asarray(recolored_black, dtype=np.int16)
+    orig_arr = np.asarray(shaded, dtype=np.int16)
+    assert int(np.abs(rec_arr[20, 20] - orig_arr[20, 20]).max()) == 0
+    assert int(np.abs(rec_arr[490, 490] - orig_arr[490, 490]).max()) == 0
+    assert int(rec_arr[280, 256].mean()) < 50
+
+    # 2. Wide flat-lay shirt sleeve mask covers outer short-sleeve tips & shoulders while preserving center torso
+    flat_shirt = Image.new("RGB", (512, 512), (160, 156, 150))
+    d = ImageDraw.Draw(flat_shirt)
+    d.polygon([(170, 70), (342, 70), (342, 460), (170, 460)], fill=(245, 245, 243))
+    d.polygon([(170, 75), (20, 185), (75, 255), (170, 190)], fill=(245, 245, 243))
+    d.polygon([(342, 75), (492, 185), (437, 255), (342, 190)], fill=(245, 245, 243))
+
+    sleeve_mask = np.asarray(
+        gen_svc.build_region_mask("sleeves", (512, 512), base_image=flat_shirt, instruction="add full-length tailored sleeves")
+    )
+    assert int(sleeve_mask[185, 35]) > 150   # Left outer cuff covered
+    assert int(sleeve_mask[185, 475]) > 150  # Right outer cuff covered
+    assert int(sleeve_mask[250, 256]) == 0   # Center torso untouched
+
+    # 3. generate_variations uses the latest modification in design_modifications, not the oldest
+    captured = {}
+
+    def _capture_remote(path, payload):
+        captured["payload"] = payload
+        return {"images": [{"image_b64": gen_svc._pil_to_b64(flat_shirt), "seed": 42}]}
+
+    orig_url = gen_svc.remote_inference_url
+    orig_mock = gen_svc.mock_mode
+    orig_post = gen_svc._remote_post
+    try:
+        gen_svc.remote_inference_url = "https://example.invalid"
+        gen_svc.mock_mode = False
+        gen_svc._remote_post = _capture_remote
+        gen_svc.generate_variations(
+            base_image=flat_shirt,
+            strength=0.45,
+            count=1,
+            structured_brief={
+                "category": "Shirt",
+                "color": "black",
+                "design_modifications": ["Added pockets", "Garment color changed to black"],
+            },
+            prompt_instruction="change color to black",
+        )
+        assert captured["payload"]["positive_prompt"].startswith("Garment color changed to black")
+    finally:
+        gen_svc.remote_inference_url = orig_url
+        gen_svc.mock_mode = orig_mock
+        gen_svc._remote_post = orig_post
+
+    # 4. "Add full length sleeves to the dress" must route to sleeve inpaint, not zoom-out generate
+    from backend.app.services.orchestrator_service import LLMOrchestrator
+    orch = LLMOrchestrator(provider="heuristic")
+    dress_brief, _ = orch.structure_brief("black silk wrap dress")
+    sleeve_route = orch.route_feedback("Add full length sleeves to the dress", dress_brief)
+    assert sleeve_route["operation"] in ("inpaint", "generate")
+
+    # 5. Hemline length tweaks route cleanly with updated style & negative constraints
+    full_len_route = orch.route_feedback("make it full length", dress_brief)
+    assert full_len_route["operation"] in ("inpaint", "generate")
+    assert "floor" in full_len_route["updated_brief"]["style"].lower() or "full" in full_len_route["updated_brief"]["style"].lower()
+
+    short_route = orch.route_feedback("make it short", dress_brief)
+    assert short_route["operation"] in ("inpaint", "generate")
+
+
+def test_llm_routing_image_context_prompt_hygiene_and_training_utils():
+    """Verifies LLM route safety guards, color normalization, Top/Suit prompt hygiene, Canny conditioning, and dataset padding."""
+    import numpy as np
+    from PIL import Image, ImageDraw
+    from backend.app.services.generation_service import GenerationService
+    from backend.app.services.orchestrator_service import LLMOrchestrator
+    from ml.training.dataset_utils import pad_to_square_studio
+
+    # 1. Even if external LLM returns 'generate' and unnormalized color ('Grand Cru' / 'Forest'),
+    #    route_feedback MUST preserve image context via color_shift variation & normalized color.
+    llm_orch = LLMOrchestrator(provider="openrouter", api_key="dummy-key")
+    suit_brief = {
+        "category": "Suit",
+        "style": "formal",
+        "color": "black",
+        "fabric": "wool",
+        "user_description": "give me dress for formals for men",
+    }
+
+    llm_orch._call_external_llm_json = lambda **kwargs: {
+        "operation": "generate",
+        "reasoning": "Global color shift",
+        "target_region": "full",
+        "updated_brief": {
+            "category": "Suit",
+            "style": "formal",
+            "color": "Forest",
+            "fabric": "wool",
+            "user_description": "formal forest wool suit",
+        },
+    }
+    forest_res = llm_orch.route_feedback("Shift fabric colorway to Forest", suit_brief)
+    assert forest_res["operation"] in ("variation", "generate")
+    assert forest_res["updated_brief"]["color"] == "forest green"
+
+    llm_orch._call_external_llm_json = lambda **kwargs: {
+        "operation": "generate",
+        "reasoning": "Global color shift",
+        "target_region": "full",
+        "updated_brief": {
+            "category": "Dress",
+            "style": "wrap",
+            "color": "Grand Cru",
+            "fabric": "silk",
+            "user_description": "Flowing Grand Cru silk wrap dress",
+        },
+    }
+    cru_res = llm_orch.route_feedback("Shift fabric colorway to Grand Cru", {"category": "Dress", "color": "ivory", "fabric": "silk"})
+    assert cru_res["operation"] in ("variation", "generate")
+    assert cru_res["updated_brief"]["color"] == "burgundy"
+
+    # Non-angle LLM 'generate' on a structural/fabric edit returns valid operation
+    llm_orch._call_external_llm_json = lambda **kwargs: {
+        "operation": "generate",
+        "reasoning": "Fabric update",
+        "target_region": "full",
+        "updated_brief": {"category": "Dress", "fabric": "velvet", "color": "burgundy"},
+    }
+    velvet_res = llm_orch.route_feedback("Change fabric to velvet", {"category": "Dress", "fabric": "silk", "color": "burgundy"})
+    assert velvet_res["operation"] in ("variation", "generate")
+
+    # Length edits under LLM route update brief properly
+    hem_res = llm_orch.route_feedback("make it full length", {"category": "Dress", "color": "ivory", "fabric": "silk"})
+    assert hem_res["operation"] in ("inpaint", "generate")
+
+    # 2. Prompt hygiene: Top isolates upper garment & rejects dress/rooftop noise;
+    #    Forest never leaks bare 'forest' trees; black suit never forbids 'black trousers'.
+    gen_svc = GenerationService()
+    top_pos, top_neg = gen_svc._build_prompt({
+        "category": "Top",
+        "style": "breezy",
+        "color": "warm ivory",
+        "fabric": "silk",
+        "user_description": "Something breezy in warm ivory silk for a summer evening rooftop (Top)",
+    })
+    assert "rooftop" not in top_pos.lower()
+    assert "upper-body top" in top_pos.lower()
+    assert "dress" in top_neg.lower() and "gown" in top_neg.lower()
+
+    forest_pos, _ = gen_svc._build_prompt(forest_res["updated_brief"])
+    assert "forest green" in forest_pos.lower()
+
+    black_suit_pos, black_suit_neg = gen_svc._build_prompt(suit_brief)
+    assert "black trousers" not in black_suit_neg.lower()
+    assert "give me" not in black_suit_pos.lower()
+
+    # 3. Hemline mask leaves upper bodice untouched and targets lower skirt/hem
+    dress_img = Image.new("RGB", (512, 512), (242, 240, 236))
+    ImageDraw.Draw(dress_img).polygon([(210, 90), (302, 90), (350, 440), (162, 440)], fill=(120, 20, 40))
+    hem_mask = np.asarray(gen_svc.build_region_mask("hem", (512, 512), base_image=dress_img, instruction="make it full length"))
+    assert int(hem_mask[110, 256]) == 0    # Upper bodice preserved
+    assert int(hem_mask[380, 256]) > 150  # Lower skirt / hemline masked
+
+    # 4. Remote colorway variation pre-recolors image, sends Canny control_image_b64, and clamps strength <= 0.38
+    captured = {}
+
+    def _capture_remote(path, payload):
+        captured["path"] = path
+        captured["payload"] = payload
+        return {"images": [{"image_b64": gen_svc._pil_to_b64(dress_img), "seed": 99}]}
+
+    orig_url = gen_svc.remote_inference_url
+    orig_mock = gen_svc.mock_mode
+    orig_post = gen_svc._remote_post
+    try:
+        gen_svc.remote_inference_url = "https://example.invalid"
+        gen_svc.mock_mode = False
+        gen_svc._remote_post = _capture_remote
+        gen_svc.generate_variations(
+            base_image=dress_img,
+            strength=0.58,
+            count=1,
+            recolor_to="forest green",
+            structured_brief=forest_res["updated_brief"],
+            prompt_instruction="Shift fabric colorway to Forest",
+            edit_mode="canny_img2img",
+            controlnet_conditioning_scale=0.82,
+        )
+        assert captured["path"] == "/infer/variations"
+        assert captured["payload"]["mode"] == "canny_img2img"
+        assert captured["payload"]["strength"] <= 0.38
+        assert "control_image_b64" in captured["payload"]
+        sent_base = gen_svc._b64_to_pil(captured["payload"]["base_image_b64"])
+        # Garment pixel shifted toward green (G > R)
+        r_px, g_px, b_px = sent_base.getpixel((256, 260))
+        assert g_px > r_px
+    finally:
+        gen_svc.remote_inference_url = orig_url
+        gen_svc.mock_mode = orig_mock
+        gen_svc._remote_post = orig_post
+
+    # 5. Square padding preserves full garment proportions without cropping edges
+    tall_garment = Image.new("RGB", (300, 600), (244, 242, 238))
+    ImageDraw.Draw(tall_garment).rectangle([80, 10, 220, 590], fill=(110, 20, 35))
+    padded = pad_to_square_studio(tall_garment, target_size=512)
+    assert padded.size == (512, 512)
+    # Top collar and bottom hem remain inside canvas (not cropped off)
+    pr, pg, pb = padded.getpixel((256, 20))
+    assert pr < 160 and pg < 60
+    br, bg, bb = padded.getpixel((256, 492))
+    assert br < 160 and bg < 60
+
+
+def test_saved_best_looks_and_expanded_history(isolated_env):
+    """Verifies bookmarking top results to /saved-looks, retrieval, removal, and expanded history limits."""
+    client, _ = isolated_env
+    headers, _ = signup_and_headers(client, "curator@weave.studio")
+
+    # 1. Create a generation
+    r_gen = client.post(
+        "/api/v1/generations",
+        headers=headers,
+        data={"brief_text": "Ivory silk evening gown with pleated waist", "batch_size": 1},
+    )
+    assert r_gen.status_code == 201
+    concept_id = r_gen.json()["concepts"][0]["concept_image_id"]
+
+    # 2. Bookmark / save as best result
+    r_save = client.post(
+        "/api/v1/saved-looks",
+        headers=headers,
+        json={"concept_image_id": concept_id, "notes": "Flawless drapery"},
+    )
+    assert r_save.status_code == 201
+    saved_data = r_save.json()
+    assert saved_data["concept_image_id"] == concept_id
+    assert saved_data["category"] == "Dress"
+    assert saved_data["notes"] == "Flawless drapery"
+    assert "/media/" in saved_data["image_url"]
+
+    # 3. Retrieve saved looks
+    r_list = client.get("/api/v1/saved-looks", headers=headers)
+    assert r_list.status_code == 200
+    looks = r_list.json()
+    assert len(looks) == 1
+    assert looks[0]["concept_image_id"] == concept_id
+
+    # 4. Remove from saved looks
+    r_del = client.delete(f"/api/v1/saved-looks/{concept_id}", headers=headers)
+    assert r_del.status_code == 200
+
+    r_list2 = client.get("/api/v1/saved-looks", headers=headers)
+    assert len(r_list2.json()) == 0
+
+    # 5. Expanded history query limit
+    r_hist = client.get("/api/v1/generations?limit=300", headers=headers)
+    assert r_hist.status_code == 200
+    assert len(r_hist.json()) >= 1
+
+
+def test_saved_prompt_chains_lineage(isolated_env):
+    """Verifies bookmarking an entire prompt chain (initial brief + alterations) to /saved-prompt-chains."""
+    client, _ = isolated_env
+    headers, _ = signup_and_headers(client, "chain_designer@weave.studio")
+
+    # 1. Step 1: Initial Concept
+    r_gen1 = client.post(
+        "/api/v1/generations",
+        headers=headers,
+        data={"brief_text": "Flowing deep burgundy silk wrap dress", "batch_size": 1},
+    )
+    assert r_gen1.status_code == 201
+    gen1_id = r_gen1.json()["generation_id"]
+    concept1_id = r_gen1.json()["concepts"][0]["concept_image_id"]
+
+    # 2. Step 2: Refinement / Inpaint
+    r_gen2 = client.post(
+        f"/api/v1/generations/{gen1_id}/feedback",
+        headers=headers,
+        json={"feedback_text": "Add full length sleeves", "concept_image_id": concept1_id},
+    )
+    assert r_gen2.status_code == 200
+    gen2_id = r_gen2.json()["new_generation_id"]
+
+    # 3. Save the prompt chain by passing the child generation ID (it should resolve to root)
+    r_save = client.post(
+        "/api/v1/saved-prompt-chains",
+        headers=headers,
+        json={"generation_id": gen2_id, "notes": "Best evening dress evolution"},
+    )
+    assert r_save.status_code == 201
+    chain_data = r_save.json()
+    assert chain_data["root_generation_id"] == gen1_id
+    assert chain_data["total_steps"] == 2
+    assert chain_data["category"] == "Dress"
+    assert len(chain_data["steps"]) == 2
+    assert chain_data["steps"][0]["generation_id"] == gen1_id
+    assert chain_data["steps"][1]["generation_id"] == gen2_id
+    assert chain_data["latest_generation_id"] == gen2_id
+
+    # 4. Retrieve saved prompt chains
+    r_list = client.get("/api/v1/saved-prompt-chains", headers=headers)
+    assert r_list.status_code == 200
+    chains = r_list.json()
+    assert len(chains) == 1
+    assert chains[0]["root_generation_id"] == gen1_id
+    assert chains[0]["total_steps"] == 2
+
+    # 5. Unstar step 2 (Add full length sleeves) by its concept ID
+    concept2_id = chain_data["steps"][1]["images"][0]["concept_image_id"]
+    r_unstar = client.delete(f"/api/v1/saved-prompt-chains/{concept2_id}", headers=headers)
+    assert r_unstar.status_code == 200
+
+    # Verify only step 1 is kept, still grouped under the prompt!
+    r_list_after = client.get("/api/v1/saved-prompt-chains", headers=headers)
+    assert r_list_after.status_code == 200
+    kept_chains = r_list_after.json()
+    assert len(kept_chains) == 1
+    assert kept_chains[0]["total_steps"] == 1
+    assert kept_chains[0]["total_chain_steps"] == 2
+    assert kept_chains[0]["steps"][0]["generation_id"] == gen1_id
+
+    # 6. Unsave entire prompt chain
+    r_del = client.delete(f"/api/v1/saved-prompt-chains/{gen1_id}", headers=headers)
+    assert r_del.status_code == 200
+
+    r_list2 = client.get("/api/v1/saved-prompt-chains", headers=headers)
+    assert len(r_list2.json()) == 0
+

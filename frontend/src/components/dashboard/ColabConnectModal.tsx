@@ -21,7 +21,7 @@ export const COLAB_SINGLE_CELL_CODE = `!fuser -k 8001/tcp || true
 !pip install -q diffusers transformers accelerate peft safetensors python-multipart
 !wget -q -O /usr/local/bin/cloudflared https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 && chmod +x /usr/local/bin/cloudflared
 
-import base64, io, re, subprocess, threading, time
+import base64, contextlib, io, re, subprocess, threading, time
 from pathlib import Path
 from typing import List, Optional
 import torch, uvicorn
@@ -111,26 +111,30 @@ def _ensure_inpaint():
     if DEVICE == "cuda": torch.cuda.empty_cache()
     for repo_id in ("stable-diffusion-v1-5/stable-diffusion-inpainting", "runwayml/stable-diffusion-inpainting"):
         try:
-            ip = StableDiffusionInpaintPipeline.from_pretrained(repo_id, torch_dtype=DTYPE, safety_checker=None, requires_safety_checker=False).to(DEVICE)
+            ip = StableDiffusionInpaintPipeline.from_pretrained(
+                repo_id,
+                vae=base_pipe.vae,
+                text_encoder=base_pipe.text_encoder,
+                tokenizer=base_pipe.tokenizer,
+                torch_dtype=DTYPE,
+                safety_checker=None,
+                requires_safety_checker=False,
+            ).to(DEVICE)
             ip.scheduler = DPMSolverMultistepScheduler.from_config(ip.scheduler.config)
             if DEVICE == "cuda": ip.enable_attention_slicing()
             if state["lora_path"]:
                 try: ip.load_lora_weights(state["lora_path"])
                 except Exception: pass
+            ip = ip.to(device=DEVICE, dtype=DTYPE)
             state["inpaint"] = ip; state["inpaint_dedicated"] = True
             return ip
         except Exception:
             continue
-    try:
-        from diffusers import AutoPipelineForInpainting
-        ip = AutoPipelineForInpainting.from_pipe(base_pipe)
-        ip.scheduler = base_pipe.scheduler
-        state["inpaint"] = ip; state["inpaint_dedicated"] = False
-        return ip
-    except Exception:
-        ip = StableDiffusionImg2ImgPipeline(vae=base_pipe.vae, text_encoder=base_pipe.text_encoder, tokenizer=base_pipe.tokenizer, unet=base_pipe.unet, scheduler=DPMSolverMultistepScheduler.from_config(base_pipe.scheduler.config), safety_checker=None, feature_extractor=None, requires_safety_checker=False).to(DEVICE)
-        state["inpaint"] = ip; state["inpaint_dedicated"] = False
-        return ip
+    from diffusers import AutoPipelineForInpainting
+    ip = AutoPipelineForInpainting.from_pipe(base_pipe).to(device=DEVICE, dtype=DTYPE)
+    ip.scheduler = base_pipe.scheduler
+    state["inpaint"] = ip; state["inpaint_dedicated"] = False
+    return ip
 
 @gpu_app.post("/infer/generate")
 def infer_generate(req: GenReq):
@@ -164,40 +168,59 @@ def infer_generate(req: GenReq):
         if ctrl is not None: kw["image"] = [ctrl] * n; kw["controlnet_conditioning_scale"] = 0.85
         else: kw["height"] = 512; kw["width"] = 512
         if use_ip and ref_img is not None: kw["ip_adapter_image"] = [ref_img] * n
-        for img, s in zip(pipe(**kw).images, seeds):
+        ctx = torch.autocast("cuda", dtype=DTYPE) if DEVICE == "cuda" else contextlib.nullcontext()
+        with ctx:
+            out_imgs = pipe(**kw).images
+        for img, s in zip(out_imgs, seeds):
             imgs.append({"image_b64": _to_b64(img), "seed": s})
     return {"images": imgs, "lora_loaded": state["lora_loaded"]}
 
 @gpu_app.post("/infer/inpaint")
 def infer_inpaint(req: InpReq):
     vp = _ensure_inpaint()
+    if not state["inpaint_dedicated"] and state["ip_loaded"] and hasattr(vp, "set_ip_adapter_scale"):
+        try: vp.set_ip_adapter_scale(0.0)
+        except Exception: pass
     base_img = _to_pil(req.base_image_b64).resize((512,512))
     mask_raw = _to_pil(req.mask_image_b64, "L").resize((512,512))
     mask_bin = mask_raw.point(lambda p: 255 if p > 32 else 0).convert("L")
     lit_ratio = sum(1 for p in mask_bin.getdata() if p > 0) / float(512 * 512)
     mask_for_pipe = mask_bin.filter(ImageFilter.MaxFilter(11 if 0.0 < lit_ratio < 0.08 else 5))
     gen = torch.Generator(device=DEVICE).manual_seed(req.seed)
-    strength_val = req.strength if req.strength is not None else (1.0 if state["inpaint_dedicated"] else 0.78)
-    try:
-        edited = vp(prompt=req.positive_prompt, negative_prompt=req.negative_prompt, image=base_img, mask_image=mask_for_pipe, num_inference_steps=max(req.steps, 26), guidance_scale=7.5, strength=strength_val, generator=gen).images[0]
-    except Exception:
+    if state["inpaint_dedicated"]:
+        strength_val = req.strength if req.strength is not None else 1.0
+    else:
+        strength_val = min(float(req.strength), 0.85) if req.strength is not None else 0.82
+    ctx = torch.autocast("cuda", dtype=DTYPE) if DEVICE == "cuda" else contextlib.nullcontext()
+    with ctx:
         try:
+            edited = vp(prompt=req.positive_prompt, negative_prompt=req.negative_prompt, image=base_img, mask_image=mask_for_pipe, num_inference_steps=max(req.steps, 26), guidance_scale=7.5, strength=strength_val, generator=gen).images[0]
+        except TypeError:
             edited = vp(prompt=req.positive_prompt, negative_prompt=req.negative_prompt, image=base_img, mask_image=mask_for_pipe, num_inference_steps=max(req.steps, 26), guidance_scale=7.5, generator=gen).images[0]
-        except Exception:
-            edited = vp(prompt=req.positive_prompt, negative_prompt=req.negative_prompt, image=base_img, strength=0.72, guidance_scale=7.5, num_inference_steps=max(req.steps, 26), generator=gen).images[0]
     soft_mask = mask_for_pipe.filter(ImageFilter.GaussianBlur(radius=6))
     return {"image_b64": _to_b64(Image.composite(edited.convert("RGB").resize((512,512)), base_img, soft_mask)), "seed": req.seed}
 
 @gpu_app.post("/infer/variations")
 def infer_variations(req: VarReq):
-    vp = StableDiffusionImg2ImgPipeline(vae=base_pipe.vae, text_encoder=base_pipe.text_encoder, tokenizer=base_pipe.tokenizer, unet=base_pipe.unet, scheduler=DPMSolverMultistepScheduler.from_config(base_pipe.scheduler.config), safety_checker=None, feature_extractor=None, requires_safety_checker=False).to(DEVICE)
+    if state.get("img2img") is None:
+        try:
+            state["img2img"] = StableDiffusionImg2ImgPipeline.from_pipe(base_pipe)
+        except Exception:
+            state["img2img"] = StableDiffusionImg2ImgPipeline(vae=base_pipe.vae, text_encoder=base_pipe.text_encoder, tokenizer=base_pipe.tokenizer, unet=base_pipe.unet, scheduler=base_pipe.scheduler, safety_checker=None, feature_extractor=None, requires_safety_checker=False).to(device=DEVICE, dtype=DTYPE)
+    vp = state["img2img"]
+    if state["ip_loaded"] and hasattr(vp, "set_ip_adapter_scale"):
+        try: vp.set_ip_adapter_scale(0.0)
+        except Exception: pass
     base_img = _to_pil(req.base_image_b64).resize((512,512)); imgs = []
     strength = max(0.1, min(0.9, req.strength))
+    ctx = torch.autocast("cuda", dtype=DTYPE) if DEVICE == "cuda" else contextlib.nullcontext()
     for offset in range(0, req.count, 4):
         n = min(4, req.count - offset)
         seeds = [req.seed + (offset + j) * 77 for j in range(n)]
         gens = [torch.Generator(device=DEVICE).manual_seed(s) for s in seeds]
-        for img, s in zip(vp(prompt=[req.positive_prompt] * n, negative_prompt=[req.negative_prompt] * n, image=[base_img] * n, strength=strength, guidance_scale=req.guidance_scale, num_inference_steps=req.steps, generator=gens).images, seeds):
+        with ctx:
+            out_imgs = vp(prompt=[req.positive_prompt] * n, negative_prompt=[req.negative_prompt] * n, image=[base_img] * n, strength=strength, guidance_scale=req.guidance_scale, num_inference_steps=req.steps, generator=gens).images
+        for img, s in zip(out_imgs, seeds):
             imgs.append({"image_b64": _to_b64(img), "seed": s})
     return {"images": imgs, "lora_loaded": state["lora_loaded"]}
 
@@ -248,7 +271,14 @@ def infer_evaluate(req: EvalReq):
 
 print("[2/3] Starting GPU inference worker & opening tunnel...", flush=True)
 threading.Thread(target=lambda: uvicorn.run(gpu_app, host="0.0.0.0", port=8001, log_level="warning"), daemon=True).start()
-time.sleep(2)
+import urllib.request
+for _ in range(30):
+    try:
+        with urllib.request.urlopen("http://127.0.0.1:8001/health", timeout=1) as _r:
+            if _r.status == 200:
+                break
+    except Exception:
+        time.sleep(0.5)
 proc = subprocess.Popen(["cloudflared", "tunnel", "--url", "http://127.0.0.1:8001", "--no-autoupdate"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
 printed_url = False
 for line in proc.stdout:

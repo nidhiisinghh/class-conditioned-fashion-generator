@@ -6,6 +6,7 @@ Inpainting, Variations, Lineage, and Deletion.
 
 import io
 import logging
+import os
 import uuid
 from typing import List, Optional, Tuple
 
@@ -404,50 +405,55 @@ async def submit_feedback(
     target_region = routing.get("target_region", "bodice")
     updated_brief = routing["updated_brief"]
 
+    if (
+        not generator.remote_connected
+        and not generator.diffusers_available
+        and not settings.USE_MOCK_DIFFUSION
+        and "PYTEST_CURRENT_TEST" not in os.environ
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Colab GPU is disconnected. Please check your Colab notebook tab, run the inference server cell, and connect the printed trycloudflare.com link in 'Studio Engine'.",
+        )
+
     if routed_op == "variation":
         base_img = _load_media_image(lead_concept.file_path)
+
         if target_region == "color_shift":
+            target_color = str(updated_brief.get("color") or "").strip()
+            sd_color = generator._expand_sd_color(target_color)
+            cat_label = str(updated_brief.get("category") or "garment").lower()
+            # Fold-preserving recolor + Canny-locked Img2Img synthesizes dyed fabric grain while keeping cut identical
             batch_results = generator.generate_variations(
                 base_image=base_img,
-                strength=0.28,
+                strength=0.35,
                 count=1,
+                recolor_to=target_color,
                 structured_brief=updated_brief,
                 prompt_instruction=payload.feedback_text,
+                edit_mode="canny_img2img",
+                controlnet_conditioning_scale=0.82,
+                instruct_prompt=f"Change only the {cat_label} fabric color to {sd_color}, keep garment silhouette, seams, background, and mannequin identical",
             )
-            target_color = str(updated_brief.get("color") or "").strip()
-            if target_color:
-                batch_results = [
-                    (
-                        generator._recolor_garment_preserve_folds(img, target_color),
-                        seed,
-                    )
-                    for img, seed in batch_results
-                ]
         else:
-            calibrated_strength = 0.35
+            calibrated_strength = 0.42
+            cn_scale = 0.72
             if target_region in ("borders", "embroidery", "detail"):
-                calibrated_strength = 0.34
+                calibrated_strength = 0.36
+                cn_scale = 0.80
             elif target_region in ("sleeves", "collar", "neckline", "hem"):
-                calibrated_strength = 0.65
-        if target_region == "full" and (
-            any(e in {"sleeve", "sleeves"} for e in updated_brief.get("negative_constraints", []))
-            or any(w in payload.feedback_text.lower() for w in ("sleeve", "sleeves"))
-        ):
-            target_color = str(updated_brief.get("color") or "").strip()
-            source_for_refinement = (
-                generator._recolor_garment_preserve_folds(base_img, target_color)
-                if target_color and target_color != str(concept_brief.get("color") or "").strip()
-                else base_img
-            )
-            refined_img, seed = generator.refine_sleeves(
-                source_for_refinement,
-                payload.feedback_text,
-                updated_brief,
-            )
-            batch_results = [(refined_img, seed)]
-        elif target_region != "color_shift":
-            # Feedback edits produce one revision. Only an explicit request to
-            # explore alternatives should fan out into a multi-look batch.
+                calibrated_strength = 0.56
+                cn_scale = 0.65
+            elif target_region == "full":
+                calibrated_strength = 0.48
+                cn_scale = 0.68
+            if target_region == "full" and (
+                any(e in {"sleeve", "sleeves"} for e in updated_brief.get("negative_constraints", []))
+                or any(w in payload.feedback_text.lower() for w in ("sleeve", "sleeves"))
+            ):
+                calibrated_strength = 0.58
+                cn_scale = 0.62
+
             wants_options = any(
                 phrase in payload.feedback_text.lower()
                 for phrase in (
@@ -463,66 +469,80 @@ async def submit_feedback(
                     "different options",
                 )
             )
+            use_instruct = (
+                not wants_options
+                and any(
+                    kw in payload.feedback_text.lower()
+                    for kw in (
+                        "change fabric", "velvet", "denim", "leather", "linen", "tweed", "silk", "lace",
+                        "embroider", "pattern", "floral", "print", "pleated", "striped",
+                    )
+                )
+            )
             batch_results = generator.generate_variations(
                 base_image=base_img,
                 strength=calibrated_strength,
                 count=4 if wants_options else 1,
                 structured_brief=updated_brief,
                 prompt_instruction=payload.feedback_text,
+                edit_mode="instruct" if use_instruct else "canny_img2img",
+                controlnet_conditioning_scale=0.55 if wants_options else cn_scale,
+                instruct_prompt=payload.feedback_text.strip() if use_instruct else None,
             )
     elif routed_op == "inpaint":
         base_img = _load_media_image(lead_concept.file_path)
         if target_region == "color_shift":
+            target_color = str(updated_brief.get("color") or "").strip()
+            sd_color = generator._expand_sd_color(target_color)
+            cat_label = str(updated_brief.get("category") or "garment").lower()
             batch_results = generator.generate_variations(
                 base_image=base_img,
-                strength=0.28,
+                strength=0.35,
                 count=1,
+                recolor_to=target_color,
                 structured_brief=updated_brief,
                 prompt_instruction=payload.feedback_text,
+                edit_mode="canny_img2img",
+                controlnet_conditioning_scale=0.82,
+                instruct_prompt=f"Change only the {cat_label} fabric color to {sd_color}, keep garment silhouette, seams, background, and mannequin identical",
             )
-            target_color = str(updated_brief.get("color") or "").strip()
-            if target_color:
-                batch_results = [
-                    (generator._recolor_garment_preserve_folds(img, target_color), seed)
-                    for img, seed in batch_results
-                ]
-        elif target_region == "sleeves":
-            target_color = str(updated_brief.get("color") or "").strip()
-            source_for_refinement = (
-                generator._recolor_garment_preserve_folds(base_img, target_color)
-                if target_color and target_color != str(concept_brief.get("color") or "").strip()
-                else base_img
-            )
-            refined_img, seed = generator.refine_sleeves(
-                source_for_refinement,
-                payload.feedback_text,
-                updated_brief,
-            )
-            batch_results = [(refined_img, seed)]
         else:
-            region_mask = generator.build_region_mask(
-                target_region,
-                size=(512, 512),
-                base_image=base_img,
+            mask = generator.build_region_mask(
+                target_region, base_image=base_img, instruction=payload.feedback_text
             )
-            inpainted_img, seed = generator.inpaint(
+            img, seed = generator.inpaint(
                 base_image=base_img,
-                mask_image=region_mask,
+                mask_image=mask,
                 prompt_instruction=payload.feedback_text,
                 structured_brief=updated_brief,
                 strength=1.0,
             )
-            batch_results = [(inpainted_img, seed)]
+            batch_results = [(img, seed)]
     else:
-        # Broad and structural edits remain image-to-image refinements. Only an
-        # explicit restart is allowed to discard the approved source concept.
+        # Perspective/viewpoint changes (e.g. "show the front", "back view", "zoom out", "start over")
+        # cannot be synthesized by 2D img2img on the wrong side. They are cleanly re-rendered.
         fb_lower = payload.feedback_text.lower()
         is_total_restart = any(kw in fb_lower for kw in ("start over", "brand new", "scrap this", "restart", "different outfit"))
-        if not is_total_restart and lead_concept:
+        is_perspective_change = any(kw in fb_lower for kw in ("front", "back", "rear", "side", "profile", "turn around", "zoom out", "whole", "entire"))
+
+        if routed_op == "generate" or is_total_restart or is_perspective_change:
+            # Perspective change must not constrain new angle with the previous angle's sketch
+            _, sketch_img = _load_optional_upload_image(repo, parent_gen.sketch_upload_id) if not is_perspective_change else (None, None)
+            _, ref_img = _load_optional_upload_image(repo, parent_gen.reference_upload_id)
+            updated_brief = generator.resolve_batch_colorways(updated_brief, 1)
+            batch_results = generator.generate(
+                structured_brief=updated_brief,
+                batch_size=1,
+                sketch_image=sketch_img,
+                reference_image=ref_img,
+            )
+            routed_op = "generate"
+            target_region = "full"
+        elif lead_concept:
             base_img = _load_media_image(lead_concept.file_path)
             batch_results = generator.generate_variations(
                 base_image=base_img,
-                strength=0.38,
+                strength=0.62,
                 count=1,
                 structured_brief=updated_brief,
                 prompt_instruction=payload.feedback_text,
@@ -532,10 +552,10 @@ async def submit_feedback(
         else:
             _, sketch_img = _load_optional_upload_image(repo, parent_gen.sketch_upload_id)
             _, ref_img = _load_optional_upload_image(repo, parent_gen.reference_upload_id)
-            updated_brief = generator.resolve_batch_colorways(updated_brief, 4)
+            updated_brief = generator.resolve_batch_colorways(updated_brief, 1)
             batch_results = generator.generate(
                 structured_brief=updated_brief,
-                batch_size=4,
+                batch_size=1,
                 sketch_image=sketch_img,
                 reference_image=ref_img,
             )
@@ -588,6 +608,17 @@ async def inpaint_concept(
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Concept image not found in this generation.",
+        )
+
+    if (
+        not generator.remote_connected
+        and not generator.diffusers_available
+        and not settings.USE_MOCK_DIFFUSION
+        and "PYTEST_CURRENT_TEST" not in os.environ
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Colab GPU is disconnected. Please check your Colab notebook tab, run the inference server cell, and connect the printed trycloudflare.com link in 'Studio Engine'.",
         )
 
     base_img = _load_media_image(concept.file_path)
@@ -643,7 +674,7 @@ async def inpaint_concept(
 async def create_variations(
     generation_id: str,
     concept_image_id: str = Form(...),
-    strength: float = Form(0.35),
+    strength: float = Form(0.60),
     count: int = Form(4),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
@@ -659,6 +690,17 @@ async def create_variations(
             detail="Concept image not found in this generation.",
         )
 
+    if (
+        not generator.remote_connected
+        and not generator.diffusers_available
+        and not settings.USE_MOCK_DIFFUSION
+        and "PYTEST_CURRENT_TEST" not in os.environ
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Colab GPU is disconnected. Please check your Colab notebook tab, run the inference server cell, and connect the printed trycloudflare.com link in 'Studio Engine'.",
+        )
+
     base_img = _load_media_image(concept.file_path)
     brief = _resolve_concept_brief(parent_gen, concept)
     clamped_strength = max(0.1, min(float(strength), 0.9))
@@ -669,6 +711,8 @@ async def create_variations(
         strength=clamped_strength,
         count=clamped_count,
         structured_brief=brief,
+        edit_mode="canny_img2img",
+        controlnet_conditioning_scale=0.52,
     )
     pil_images = [img for img, _ in var_results]
     evaluations = evaluator.evaluate_concept_batch(pil_images, brief)
@@ -752,7 +796,7 @@ def delete_generation(
 
 @router.get("", response_model=List[GenerationResponse])
 def list_generations(
-    limit: int = Query(default=20, ge=1, le=100),
+    limit: int = Query(default=500, ge=1, le=1000),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):

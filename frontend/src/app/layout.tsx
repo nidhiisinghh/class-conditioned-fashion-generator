@@ -34,7 +34,10 @@ export default function RootLayout({
       suppressHydrationWarning
       className={`${cormorant.variable} ${jakarta.variable}`}
     >
-      <body className="bg-luxury-ivory text-luxury-espresso font-sans min-h-screen antialiased selection:bg-luxury-burgundy selection:text-luxury-card">
+      <body
+        suppressHydrationWarning
+        className="bg-luxury-ivory text-luxury-espresso font-sans min-h-screen antialiased selection:bg-luxury-burgundy selection:text-luxury-card"
+      >
         <ThemeProvider>{children}</ThemeProvider>
       </body>
     </html>

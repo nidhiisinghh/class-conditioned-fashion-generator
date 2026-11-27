@@ -6,6 +6,7 @@ and exposes a FastAPI server tunneled securely to your local Mac backend.
 """
 
 import base64
+import contextlib
 import io
 import os
 import re
@@ -14,20 +15,28 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+import numpy as np
 import torch
 import uvicorn
 from diffusers import (
     ControlNetModel,
     DPMSolverMultistepScheduler,
+    EulerAncestralDiscreteScheduler,
+    StableDiffusionControlNetImg2ImgPipeline,
     StableDiffusionControlNetPipeline,
     StableDiffusionImg2ImgPipeline,
     StableDiffusionInpaintPipeline,
+    StableDiffusionInstructPix2PixPipeline,
     StableDiffusionPipeline,
 )
 from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from PIL import Image, ImageDraw, ImageFilter
 from pydantic import BaseModel
+
+# Ensure Colab uses native fast local SSD cache, not corrupted Drive FUSE
+if "HF_HOME" in os.environ:
+    del os.environ["HF_HOME"]
 
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 DTYPE = torch.float16 if DEVICE == "cuda" else torch.float32
@@ -79,6 +88,8 @@ class ModelState:
         self.inpaint_pipe: Optional[StableDiffusionInpaintPipeline] = None
         self.inpaint_is_dedicated: bool = False
         self.controlnet_pipe: Optional[StableDiffusionControlNetPipeline] = None
+        self.canny_controlnet: Optional[ControlNetModel] = None
+        self.instruct_pipe: Optional[StableDiffusionInstructPix2PixPipeline] = None
         self.ip_adapter_loaded: bool = False
         self.clip_model: Any = None
         self.clip_processor: Any = None
@@ -86,12 +97,41 @@ class ModelState:
         self.lora_loaded: bool = False
         self.lora_path: Optional[str] = None
 
+    def _activate_unet_family(self, keep: str) -> None:
+        """Guards T4 VRAM by moving inactive heavy UNets to CPU only when free VRAM gets tight."""
+        if DEVICE != "cuda":
+            return
+        try:
+            free_bytes, _ = torch.cuda.mem_get_info()
+            if free_bytes > 3_200_000_000:
+                return
+            if keep != "base" and self.base_pipe is not None:
+                self.base_pipe.unet.to("cpu")
+            if keep != "inpaint" and self.inpaint_pipe is not None:
+                self.inpaint_pipe.unet.to("cpu")
+            if keep != "instruct" and self.instruct_pipe is not None:
+                self.instruct_pipe.unet.to("cpu")
+            torch.cuda.empty_cache()
+        except Exception:
+            pass
+        try:
+            if keep == "base" and self.base_pipe is not None:
+                self.base_pipe.unet.to(DEVICE)
+            elif keep == "inpaint" and self.inpaint_pipe is not None:
+                self.inpaint_pipe.unet.to(DEVICE)
+            elif keep == "instruct" and self.instruct_pipe is not None:
+                self.instruct_pipe.unet.to(DEVICE)
+        except Exception:
+            pass
+
     def _find_existing_lora(self) -> Optional[Path]:
         candidates = [
             LORA_DIR,
             Path("/content/drive/MyDrive/weave/checkpoints/final_fashion_lora"),
             Path("/content/drive/MyDrive/weave/checkpoints/fashion_lora/final_fashion_lora"),
             Path("/content/final_fashion_lora"),
+            Path("ml/checkpoints/final_fashion_lora"),
+            Path("/content/weave/ml/checkpoints/final_fashion_lora"),
         ]
         for folder in candidates:
             if (folder / "adapter_model.safetensors").exists():
@@ -122,6 +162,43 @@ class ModelState:
 
         return self.base_pipe
 
+    def _load_lora_into_pipe(self, pipe, folder: Path) -> None:
+        """Loads trained Fashion LoRA into a pipeline, supporting PEFT unwrapped & standard diffusers formats."""
+        folder_str = str(folder)
+        loaded_unet = False
+        # 1. First attempt: standard diffusers loader with prefix=None for PEFT-format weights
+        try:
+            pipe.load_lora_weights(folder_str, prefix=None)
+            loaded_unet = True
+        except (TypeError, Exception):
+            pass
+
+        # 2. Second attempt: standard load_lora_weights
+        if not loaded_unet:
+            try:
+                pipe.load_lora_weights(folder_str)
+                loaded_unet = True
+            except Exception:
+                pass
+
+        # 3. Third attempt: PeftModel fallback directly on unet
+        if not loaded_unet:
+            try:
+                from peft import PeftModel
+                pipe.unet = PeftModel.from_pretrained(pipe.unet, folder_str)
+            except Exception as exc:
+                print(f"[Weave GPU] PeftModel fallback note: {exc}")
+
+        # Optional companion Text Encoder LoRA if saved alongside UNet LoRA
+        te_folder = folder / "text_encoder_lora"
+        if (te_folder / "adapter_model.safetensors").exists() and not hasattr(pipe.text_encoder, "peft_config"):
+            try:
+                from peft import PeftModel
+                pipe.text_encoder = PeftModel.from_pretrained(pipe.text_encoder, str(te_folder))
+                print(f"[Weave GPU] Text Encoder LoRA loaded from {te_folder}")
+            except Exception as exc:
+                print(f"[Weave GPU] Text Encoder LoRA note: {exc}")
+
     def apply_lora(self, folder: Path) -> None:
         pipe = self.ensure_base_pipe()
         try:
@@ -129,7 +206,7 @@ class ModelState:
                 pipe.unload_lora_weights()
         except Exception:
             pass
-        pipe.load_lora_weights(str(folder))
+        self._load_lora_into_pipe(pipe, folder)
         self.lora_loaded = True
         self.lora_path = str(folder)
         print(f"[Weave GPU] Trained Fashion LoRA injected from {folder}")
@@ -138,7 +215,7 @@ class ModelState:
             try:
                 if hasattr(self.inpaint_pipe, "unload_lora_weights"):
                     self.inpaint_pipe.unload_lora_weights()
-                self.inpaint_pipe.load_lora_weights(str(folder))
+                self._load_lora_into_pipe(self.inpaint_pipe, folder)
             except Exception as exc:
                 print(f"[Weave GPU] Note applying LoRA to inpaint pipe: {exc}")
 
@@ -146,23 +223,98 @@ class ModelState:
             try:
                 if hasattr(self.controlnet_pipe, "unload_lora_weights"):
                     self.controlnet_pipe.unload_lora_weights()
-                self.controlnet_pipe.load_lora_weights(str(folder))
+                self._load_lora_into_pipe(self.controlnet_pipe, folder)
             except Exception as exc:
                 print(f"[Weave GPU] Note applying LoRA to controlnet pipe: {exc}")
 
     def ensure_img2img_pipe(self) -> StableDiffusionImg2ImgPipeline:
         base = self.ensure_base_pipe()
-        pipe = StableDiffusionImg2ImgPipeline.from_pipe(base)
+        self._activate_unet_family("base")
+        try:
+            pipe = StableDiffusionImg2ImgPipeline.from_pipe(base)
+        except Exception:
+            pipe = StableDiffusionImg2ImgPipeline(
+                vae=base.vae,
+                text_encoder=base.text_encoder,
+                tokenizer=base.tokenizer,
+                unet=base.unet,
+                scheduler=base.scheduler,
+                safety_checker=None,
+                feature_extractor=None,
+                requires_safety_checker=False,
+            ).to(DEVICE)
         pipe.scheduler = base.scheduler
+        self.ensure_ip_adapter(pipe, False)
         return pipe
+
+    def ensure_canny_img2img_pipe(self) -> Optional[StableDiffusionControlNetImg2ImgPipeline]:
+        """Builds structure-locked Canny ControlNet + Img2Img sharing base UNet & Fashion LoRA."""
+        try:
+            base = self.ensure_base_pipe()
+            self._activate_unet_family("base")
+            if self.canny_controlnet is None:
+                print("[Weave GPU] Loading ControlNet Canny (lllyasviel/control_v11p_sd15_canny)...")
+                self.canny_controlnet = ControlNetModel.from_pretrained(
+                    "lllyasviel/control_v11p_sd15_canny",
+                    torch_dtype=DTYPE,
+                ).to(DEVICE)
+            pipe = StableDiffusionControlNetImg2ImgPipeline(
+                vae=base.vae,
+                text_encoder=base.text_encoder,
+                tokenizer=base.tokenizer,
+                unet=base.unet,
+                controlnet=self.canny_controlnet,
+                scheduler=base.scheduler,
+                safety_checker=None,
+                feature_extractor=None,
+                requires_safety_checker=False,
+            ).to(DEVICE)
+            if DEVICE == "cuda":
+                pipe.enable_attention_slicing()
+            self.ensure_ip_adapter(pipe, False)
+            return pipe
+        except Exception as exc:
+            print(f"[Weave GPU] ControlNet Canny Img2Img unavailable ({exc}); falling back to plain Img2Img.")
+            return None
+
+    def ensure_instruct_pipe(self) -> Optional[StableDiffusionInstructPix2PixPipeline]:
+        """Lazy loader for 8-channel InstructPix2Pix model grounded directly on source image latents."""
+        if self.instruct_pipe is not None:
+            self._activate_unet_family("instruct")
+            return self.instruct_pipe
+        try:
+            base = self.ensure_base_pipe()
+            self._activate_unet_family("instruct")
+            print("[Weave GPU] Loading InstructPix2Pix (timbrooks/instruct-pix2pix) for image-grounded editing...")
+            pipe = StableDiffusionInstructPix2PixPipeline.from_pretrained(
+                "timbrooks/instruct-pix2pix",
+                vae=base.vae,
+                text_encoder=base.text_encoder,
+                tokenizer=base.tokenizer,
+                torch_dtype=DTYPE,
+                safety_checker=None,
+                requires_safety_checker=False,
+            )
+            pipe.scheduler = EulerAncestralDiscreteScheduler.from_config(pipe.scheduler.config)
+            pipe = pipe.to(DEVICE)
+            if DEVICE == "cuda":
+                pipe.enable_attention_slicing()
+            self.instruct_pipe = pipe
+            return self.instruct_pipe
+        except Exception as exc:
+            print(f"[Weave GPU] InstructPix2Pix unavailable ({exc}); falling back to ControlNet Canny Img2Img.")
+            return None
 
     def ensure_inpaint_pipe(self):
         if self.inpaint_pipe is not None:
+            self._activate_unet_family("inpaint")
             return self.inpaint_pipe
 
         if DEVICE == "cuda":
             torch.cuda.empty_cache()
 
+        base = self.ensure_base_pipe()
+        self._activate_unet_family("inpaint")
         inpaint_candidates = [
             "stable-diffusion-v1-5/stable-diffusion-inpainting",
             "runwayml/stable-diffusion-inpainting",
@@ -172,6 +324,9 @@ class ModelState:
                 print(f"[Weave GPU] Loading dedicated 9-channel inpainting model ({repo_id})...")
                 pipe = StableDiffusionInpaintPipeline.from_pretrained(
                     repo_id,
+                    vae=base.vae,
+                    text_encoder=base.text_encoder,
+                    tokenizer=base.tokenizer,
                     torch_dtype=DTYPE,
                     safety_checker=None,
                     requires_safety_checker=False,
@@ -182,19 +337,19 @@ class ModelState:
                     pipe.enable_attention_slicing()
                 if self.lora_path:
                     try:
-                        pipe.load_lora_weights(self.lora_path)
+                        self._load_lora_into_pipe(pipe, Path(self.lora_path))
                     except Exception as exc:
                         print(f"[Weave GPU] Note applying LoRA to dedicated inpaint pipe: {exc}")
+                pipe = pipe.to(device=DEVICE, dtype=DTYPE)
                 self.inpaint_pipe = pipe
                 self.inpaint_is_dedicated = True
                 return self.inpaint_pipe
             except Exception as exc:
                 print(f"[Weave GPU] Dedicated inpaint repo {repo_id} failed ({exc})")
 
-        base = self.ensure_base_pipe()
         try:
             from diffusers import AutoPipelineForInpainting
-            pipe = AutoPipelineForInpainting.from_pipe(base)
+            pipe = AutoPipelineForInpainting.from_pipe(base).to(device=DEVICE, dtype=DTYPE)
             pipe.scheduler = base.scheduler
             if DEVICE == "cuda":
                 pipe.enable_attention_slicing()
@@ -204,7 +359,7 @@ class ModelState:
         except Exception as exc:
             print(f"[Notice] AutoPipelineForInpainting.from_pipe fallback ({exc}); attempting StableDiffusionInpaintPipeline.from_pipe...")
 
-        pipe = StableDiffusionInpaintPipeline.from_pipe(base)
+        pipe = StableDiffusionInpaintPipeline.from_pipe(base).to(device=DEVICE, dtype=DTYPE)
         pipe.scheduler = base.scheduler
         if DEVICE == "cuda":
             pipe.enable_attention_slicing()
@@ -302,15 +457,39 @@ class InpaintRequest(BaseModel):
     strength: Optional[float] = None
 
 
+def _extract_canny_edges(img: Image.Image) -> Image.Image:
+    rgb = img.convert("RGB").resize((512, 512), Image.Resampling.BICUBIC)
+    try:
+        import cv2  # type: ignore
+
+        edges = cv2.Canny(np.asarray(rgb, dtype=np.uint8), 75, 175)
+        return Image.fromarray(edges, mode="L").convert("RGB")
+    except Exception:
+        gray = np.asarray(rgb.convert("L"), dtype=np.float32)
+        gx = np.abs(gray[:, 2:] - gray[:, :-2])
+        gy = np.abs(gray[2:, :] - gray[:-2, :])
+        mag = np.zeros_like(gray)
+        mag[1:-1, 1:-1] = np.hypot(gx[1:-1, :], gy[:, 1:-1])
+        thresh = max(18.0, float(np.percentile(mag, 84)))
+        edges = ((mag >= thresh).astype(np.uint8)) * 255
+        return Image.fromarray(edges, mode="L").convert("RGB")
+
+
 class VariationsRequest(BaseModel):
     positive_prompt: str
+    positive_prompts: Optional[List[str]] = None
     negative_prompt: str = "blurry, low resolution, watermark, text, deformed"
     base_image_b64: str
-    strength: float = 0.35
+    control_image_b64: Optional[str] = None
+    strength: float = 0.60
     count: int = 4
     seed: int = 4242
     steps: int = 25
     guidance_scale: float = 7.5
+    mode: str = "canny_img2img"
+    controlnet_conditioning_scale: float = 0.75
+    image_guidance_scale: float = 1.6
+    instruct_prompt: Optional[str] = None
 
 
 class TryOnRequest(BaseModel):
@@ -356,6 +535,8 @@ def health() -> Dict[str, Any]:
         "lora_path": STATE.lora_path,
         "supports_multi_prompt": True,
         "supports_evaluate": True,
+        "supports_canny_variations": True,
+        "supports_instruct_edit": True,
         "clip_evaluator": STATE.clip_model_id,
     }
 
@@ -379,6 +560,7 @@ def infer_generate(req: GenerateRequest) -> Dict[str, Any]:
             if req.sketch_b64
             else STATE.ensure_base_pipe()
         )
+        STATE._activate_unet_family("base")
         control_img = _b64_to_pil(req.sketch_b64, "RGB") if req.sketch_b64 else None
         ref_img = _b64_to_pil(req.reference_b64, "RGB").resize((512, 512)) if req.reference_b64 else None
         use_ip = STATE.ensure_ip_adapter(pipe, ref_img is not None) if control_img is None else False
@@ -405,7 +587,9 @@ def infer_generate(req: GenerateRequest) -> Dict[str, Any]:
             if use_ip and ref_img is not None:
                 kwargs["ip_adapter_image"] = [ref_img] * cur_n
 
-            imgs = pipe(**kwargs).images
+            ctx = torch.autocast("cuda", dtype=DTYPE) if DEVICE == "cuda" else contextlib.nullcontext()
+            with ctx:
+                imgs = pipe(**kwargs).images
             for img, cur_seed in zip(imgs, seeds):
                 out_images.append({"image_b64": _pil_to_b64(img), "seed": cur_seed})
 
@@ -430,6 +614,12 @@ def infer_inpaint(req: InpaintRequest) -> Dict[str, Any]:
             mask_for_pipe = mask_bin.filter(ImageFilter.MaxFilter(5))
 
         gen = torch.Generator(device=DEVICE).manual_seed(req.seed)
+        if not STATE.inpaint_is_dedicated:
+            STATE.ensure_ip_adapter(pipe, False)
+        if STATE.inpaint_is_dedicated:
+            strength_val = req.strength if req.strength is not None else 1.0
+        else:
+            strength_val = min(float(req.strength), 0.85) if req.strength is not None else 0.82
         inpaint_kwargs: Dict[str, Any] = {
             "prompt": req.positive_prompt,
             "negative_prompt": req.negative_prompt,
@@ -437,14 +627,16 @@ def infer_inpaint(req: InpaintRequest) -> Dict[str, Any]:
             "mask_image": mask_for_pipe,
             "num_inference_steps": max(req.steps, 26),
             "guidance_scale": 7.5,
-            "strength": req.strength if req.strength is not None else (1.0 if STATE.inpaint_is_dedicated else 0.78),
+            "strength": strength_val,
             "generator": gen,
         }
-        try:
-            img = pipe(**inpaint_kwargs).images[0]
-        except TypeError:
-            inpaint_kwargs.pop("strength", None)
-            img = pipe(**inpaint_kwargs).images[0]
+        ctx = torch.autocast("cuda", dtype=DTYPE) if DEVICE == "cuda" else contextlib.nullcontext()
+        with ctx:
+            try:
+                img = pipe(**inpaint_kwargs).images[0]
+            except TypeError:
+                inpaint_kwargs.pop("strength", None)
+                img = pipe(**inpaint_kwargs).images[0]
 
         # Soft Gaussian-feathered composite so borders blend invisibly and unmasked pixels stay intact
         soft_mask = mask_for_pipe.filter(ImageFilter.GaussianBlur(radius=6))
@@ -457,28 +649,85 @@ def infer_inpaint(req: InpaintRequest) -> Dict[str, Any]:
 @app.post("/infer/variations")
 def infer_variations(req: VariationsRequest) -> Dict[str, Any]:
     try:
-        pipe = STATE.ensure_img2img_pipe()
         base_img = _b64_to_pil(req.base_image_b64, "RGB").resize((512, 512))
         out_images: List[Dict[str, Any]] = []
         clamped_strength = max(0.1, min(0.9, req.strength))
         chunk_size = 4
+        prompts = (
+            req.positive_prompts
+            if (req.positive_prompts and len(req.positive_prompts) >= req.count)
+            else [req.positive_prompt] * req.count
+        )
+
+        requested_mode = (req.mode or "canny_img2img").lower().strip()
+        mode_used = "img2img"
+        pipe: Any = None
+        canny_img: Optional[Image.Image] = None
+
+        if requested_mode == "instruct":
+            instruct_pipe = STATE.ensure_instruct_pipe()
+            if instruct_pipe is not None:
+                pipe = instruct_pipe
+                mode_used = "instruct"
+
+        if pipe is None and requested_mode in ("canny_img2img", "instruct"):
+            canny_pipe = STATE.ensure_canny_img2img_pipe()
+            if canny_pipe is not None:
+                pipe = canny_pipe
+                canny_img = (
+                    _b64_to_pil(req.control_image_b64, "RGB").resize((512, 512))
+                    if req.control_image_b64
+                    else _extract_canny_edges(base_img)
+                )
+                mode_used = "canny_img2img"
+
+        if pipe is None:
+            pipe = STATE.ensure_img2img_pipe()
+            mode_used = "img2img"
+
         for offset in range(0, req.count, chunk_size):
             cur_n = min(chunk_size, req.count - offset)
             seeds = [req.seed + (offset + j) * 77 for j in range(cur_n)]
             gens = [torch.Generator(device=DEVICE).manual_seed(s) for s in seeds]
-            imgs = pipe(
-                prompt=[req.positive_prompt] * cur_n,
-                negative_prompt=[req.negative_prompt] * cur_n,
-                image=[base_img] * cur_n,
-                strength=clamped_strength,
-                guidance_scale=req.guidance_scale,
-                num_inference_steps=req.steps,
-                generator=gens,
-            ).images
+            ctx = torch.autocast("cuda", dtype=DTYPE) if DEVICE == "cuda" else contextlib.nullcontext()
+            with ctx:
+                if mode_used == "instruct":
+                    edit_prompts = [req.instruct_prompt or prompts[offset + j] for j in range(cur_n)]
+                    imgs = pipe(
+                        prompt=edit_prompts,
+                        negative_prompt=[req.negative_prompt] * cur_n,
+                        image=[base_img] * cur_n,
+                        num_inference_steps=max(20, req.steps),
+                        guidance_scale=req.guidance_scale,
+                        image_guidance_scale=max(1.1, min(2.4, float(req.image_guidance_scale))),
+                        generator=gens,
+                    ).images
+                elif mode_used == "canny_img2img" and canny_img is not None:
+                    imgs = pipe(
+                        prompt=prompts[offset : offset + cur_n],
+                        negative_prompt=[req.negative_prompt] * cur_n,
+                        image=[base_img] * cur_n,
+                        control_image=[canny_img] * cur_n,
+                        strength=clamped_strength,
+                        controlnet_conditioning_scale=max(0.0, min(1.2, float(req.controlnet_conditioning_scale))),
+                        guidance_scale=req.guidance_scale,
+                        num_inference_steps=req.steps,
+                        generator=gens,
+                    ).images
+                else:
+                    imgs = pipe(
+                        prompt=prompts[offset : offset + cur_n],
+                        negative_prompt=[req.negative_prompt] * cur_n,
+                        image=[base_img] * cur_n,
+                        strength=clamped_strength,
+                        guidance_scale=req.guidance_scale,
+                        num_inference_steps=req.steps,
+                        generator=gens,
+                    ).images
             for img, cur_seed in zip(imgs, seeds):
                 out_images.append({"image_b64": _pil_to_b64(img), "seed": cur_seed})
 
-        return {"images": out_images, "lora_loaded": STATE.lora_loaded}
+        return {"images": out_images, "lora_loaded": STATE.lora_loaded, "mode_used": mode_used}
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc))
 

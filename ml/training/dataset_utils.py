@@ -12,6 +12,7 @@ import os
 import json
 import random
 from typing import Dict, List, Optional, Tuple, Any
+import numpy as np
 from PIL import Image, ImageDraw, ImageFilter
 import torch
 from torch.utils.data import Dataset
@@ -92,10 +93,46 @@ def stratified_train_val_split(
     return train_items, val_items
 
 
+def pad_to_square_studio(
+    image: Image.Image,
+    target_size: int = 512,
+    fill: Tuple[int, int, int] = (244, 242, 238),
+) -> Image.Image:
+    """Resizes garment preserving aspect ratio and pads onto a clean studio canvas (no collar/hem cropping)."""
+    rgb = image.convert("RGB")
+    w, h = rgb.size
+    if w == target_size and h == target_size:
+        return rgb
+    scale = target_size / float(max(w, h))
+    nw, nh = max(1, int(round(w * scale))), max(1, int(round(h * scale)))
+    resized = rgb.resize((nw, nh), Image.Resampling.BICUBIC)
+    canvas = Image.new("RGB", (target_size, target_size), fill)
+    canvas.paste(resized, ((target_size - nw) // 2, (target_size - nh) // 2))
+    return canvas
+
+
+def estimate_has_human_subject(image: Image.Image) -> bool:
+    """Distinguishes worn model photography from unworn flat-lay / ghost-mannequin product shots."""
+    try:
+        arr = np.asarray(image.convert("RGB").resize((128, 128)), dtype=np.float32)
+        r, g, b = arr[:, :, 0], arr[:, :, 1], arr[:, :, 2]
+        skin = (
+            (r > 85) & (g > 45) & (b > 30)
+            & (r > g) & (g > b)
+            & ((r - g) >= 12) & ((r - b) >= 20)
+            & ((g - b) <= 58)
+        )
+        return float(skin.mean()) > 0.035 or float(skin[:28, 36:92].mean()) > 0.06
+    except Exception:
+        return False
+
+
 class FashionDiffusionDataset(Dataset):
     """
     Dataset for Stable Diffusion 1.5 LoRA training.
-    Loads real fashion photographs from Hugging Face or local directories with stratified balancing.
+    Loads fashion photographs from local directories or Hugging Face with:
+    - Aspect-ratio-preserving square padding (prevents cropped collars/hems)
+    - Disentangled unworn-product vs model-worn captions
     """
     def __init__(
         self,
@@ -103,31 +140,40 @@ class FashionDiffusionDataset(Dataset):
         tokenizer: Optional[CLIPTokenizer] = None,
         size: int = 512,
         center_crop: bool = True,
+        pad_to_square: bool = True,
         use_real_hf_dataset: bool = True,
-        max_samples: Optional[int] = 6000,
+        max_samples: Optional[int] = 12000,
         caption_dropout: float = 0.0,
         seed: int = 42,
     ):
         self.tokenizer = tokenizer
         self.size = size
+        self.pad_to_square = pad_to_square
         self.caption_dropout = max(0.0, min(1.0, float(caption_dropout)))
         self.items: List[Dict[str, Any]] = []
 
         # Image preprocessing for Diffusion (values in [-1, 1])
-        crop_fn = transforms.CenterCrop(size) if center_crop else transforms.RandomCrop(size)
-        self.image_transforms = transforms.Compose([
-            transforms.Resize(size, interpolation=transforms.InterpolationMode.BICUBIC),
-            crop_fn,
-            transforms.ToTensor(),
-            transforms.Normalize([0.5, 0.5, 0.5], [0.5, 0.5, 0.5]),
-        ])
+        if pad_to_square:
+            self.image_transforms = transforms.Compose([
+                transforms.Lambda(lambda im: pad_to_square_studio(im, size)),
+                transforms.ToTensor(),
+                transforms.Normalize([0.5, 0.5, 0.5], [0.5, 0.5, 0.5]),
+            ])
+        else:
+            crop_fn = transforms.CenterCrop(size) if center_crop else transforms.RandomCrop(size)
+            self.image_transforms = transforms.Compose([
+                transforms.Resize(size, interpolation=transforms.InterpolationMode.BICUBIC),
+                crop_fn,
+                transforms.ToTensor(),
+                transforms.Normalize([0.5, 0.5, 0.5], [0.5, 0.5, 0.5]),
+            ])
 
         # Priority 1: User's local dataset (e.g. high-res curated dataset in Google Drive)
         if data_dir and os.path.exists(data_dir):
             print(f"[Dataset] Loading from local directory: {data_dir}")
             self._load_from_directory(data_dir)
 
-        # Priority 2: Real Hugging Face Fashion Dataset (ashraq/fashion-product-images-small)
+        # Priority 2: Hugging Face Fashion Dataset with unworn vs model-worn caption disentanglement
         if len(self.items) == 0 and use_real_hf_dataset:
             try:
                 print("[Dataset] Loading REAL fashion photographs from Hugging Face: ashraq/fashion-product-images-small...")
@@ -142,21 +188,35 @@ class FashionDiffusionDataset(Dataset):
                     cat = map_article_type_to_category(row.get("articleType", ""))
                     if cat is None or row.get("image") is None:
                         continue
-                    col = (row.get("baseColour") or "").strip()
-                    name = (row.get("productDisplayName") or f"{col} {cat}").strip()
-                    usage = (row.get("usage") or "").strip()
-                    usage_part = f", {usage.lower()} style" if usage else ""
-                    prompt = f"{col.lower()} {name.lower()}, {cat.lower()}{usage_part}, studio garment photography, neutral background".strip(", ")
+                    pil_img = row["image"]
+                    col = (row.get("baseColour") or "").strip().lower()
+                    name = (row.get("productDisplayName") or f"{col} {cat}").strip().lower()
+                    usage = (row.get("usage") or "").strip().lower()
+                    usage_part = f", {usage} style" if usage else ""
+                    has_model = estimate_has_human_subject(pil_img)
+                    if has_model:
+                        prefix = "editorial studio photograph of model wearing"
+                    elif cat.lower() in {"top", "shirt", "sweater", "hoodie", "pants", "shorts", "skirt"}:
+                        prefix = "unworn garment only, flat lay studio product photograph of"
+                    else:
+                        prefix = "unworn garment only, ghost mannequin studio product photograph of"
+                    prompt = f"{prefix} {col} {name}, full {cat.lower()} visible collar to hem{usage_part}, plain off-white studio backdrop".strip(", ")
                     buckets[cat].append({
-                        "pil_image": row["image"],
+                        "pil_image": pil_img,
                         "text": prompt,
                         "category_idx": CATEGORY_TO_IDX[cat],
                         "category": cat,
+                        "is_unworn": not has_model,
                     })
 
                 rng = random.Random(seed)
                 for cat in FASHION_CATEGORIES:
-                    rng.shuffle(buckets[cat])
+                    # Prefer clean unworn garments first so model prioritizes unworn studio tailoring
+                    unworn = [it for it in buckets[cat] if it.get("is_unworn")]
+                    worn = [it for it in buckets[cat] if not it.get("is_unworn")]
+                    rng.shuffle(unworn)
+                    rng.shuffle(worn)
+                    buckets[cat] = unworn + worn
 
                 per_cat_cap = max(1, (max_samples // len(FASHION_CATEGORIES))) if max_samples else None
                 for cat in FASHION_CATEGORIES:

@@ -29,6 +29,7 @@ import {
   Send,
   SlidersHorizontal,
   Sparkles,
+  Star,
   UserCheck,
   Wand2,
   X,
@@ -233,6 +234,8 @@ export default function DesignStudioPage() {
 
   // Modals & boards
   const [boards, setBoards] = useState<Board[]>([]);
+  const [savedConceptIds, setSavedConceptIds] = useState<Set<string>>(new Set());
+  const [savedChainRootIds, setSavedChainRootIds] = useState<Set<string>>(new Set());
   const [brushTargetConcept, setBrushTargetConcept] =
     useState<ConceptImage | null>(null);
   const [variationsTargetConcept, setVariationsTargetConcept] =
@@ -355,14 +358,22 @@ export default function DesignStudioPage() {
       if (!h || !active) return;
 
       try {
-        const [liveGens, liveBoards] = await Promise.all([
-          api.listGenerations(20),
+        const [liveGens, liveBoards, liveSaved, liveChains] = await Promise.all([
+          api.listGenerations(500),
           api.listBoards(),
+          api.listSavedLooks().catch(() => []),
+          api.listSavedPromptChains().catch(() => []),
         ]);
         if (!active) return;
         setLastAuthBlocked(false);
         setGenerations(liveGens);
         setBoards(liveBoards);
+        if (Array.isArray(liveSaved)) {
+          setSavedConceptIds(new Set(liveSaved.map((s) => s.concept_image_id)));
+        }
+        if (Array.isArray(liveChains)) {
+          setSavedChainRootIds(new Set(liveChains.map((c) => c.root_generation_id)));
+        }
         if (liveGens.length > 0) {
           selectGeneration(liveGens[0]);
         }
@@ -392,7 +403,7 @@ export default function DesignStudioPage() {
         const filtered = prev.filter(
           (item) => item.generation_id !== gen.generation_id
         );
-        return [gen, ...filtered].slice(0, 20);
+        return [gen, ...filtered];
       });
       loadLineage(gen.generation_id);
       void refreshHealth();
@@ -761,6 +772,127 @@ export default function DesignStudioPage() {
     }
   };
 
+  const handleToggleSaveLook = async (concept: ConceptImage) => {
+    const isSaved = savedConceptIds.has(concept.concept_image_id);
+    try {
+      if (isSaved) {
+        await api.unsaveBestLook(concept.concept_image_id);
+        setSavedConceptIds((prev) => {
+          const next = new Set(prev);
+          next.delete(concept.concept_image_id);
+          return next;
+        });
+        setNotice({ message: "Removed look from Best Results.", tone: "info" });
+      } else {
+        await api.saveBestLook(concept.concept_image_id);
+        setSavedConceptIds((prev) => new Set(prev).add(concept.concept_image_id));
+        setNotice({ message: "Saved to Best Results Archive ⭐", tone: "info" });
+      }
+    } catch (err) {
+      console.error("Failed to toggle save look:", err);
+      setNotice({
+        message: extractErrorMessage(err, "Could not update Best Results."),
+        tone: "error",
+      });
+    }
+  };
+
+  const findRootGenerationId = useCallback(
+    (genId: string): string => {
+      const gen = generations.find((g) => g.generation_id === genId);
+      if (!gen) return genId;
+      let curr = gen;
+      const visited = new Set<string>([curr.generation_id]);
+      while (curr.parent_generation_id) {
+        if (visited.has(curr.parent_generation_id)) break;
+        visited.add(curr.parent_generation_id);
+        const parent = generations.find(
+          (g) => g.generation_id === curr.parent_generation_id
+        );
+        if (!parent) break;
+        curr = parent;
+      }
+      return curr.generation_id;
+    },
+    [generations]
+  );
+
+  const handleToggleSaveConcept = async (conceptId: string, generationId: string) => {
+    const isSaved = savedConceptIds.has(conceptId);
+    try {
+      if (isSaved) {
+        await api.unsavePromptChain(conceptId);
+        setSavedConceptIds((prev) => {
+          const next = new Set(prev);
+          next.delete(conceptId);
+          return next;
+        });
+        setNotice({ message: "Unstarred step from prompt.", tone: "info" });
+      } else {
+        await api.savePromptChain(generationId, conceptId);
+        setSavedConceptIds((prev) => new Set(prev).add(conceptId));
+        setNotice({ message: "Saved step under this prompt ⭐", tone: "info" });
+      }
+    } catch (err) {
+      console.error("Failed to toggle save concept:", err);
+      setNotice({
+        message: extractErrorMessage(err, "Could not update saved step."),
+        tone: "error",
+      });
+    }
+  };
+
+  const handleToggleSaveChain = async (genId: string) => {
+    const rootId = findRootGenerationId(genId);
+    const chainGens = generations.filter(
+      (g) => findRootGenerationId(g.generation_id) === rootId
+    );
+    const allChainConceptIds = chainGens.flatMap((g) =>
+      g.concepts.map((c) => c.concept_image_id)
+    );
+    const allSaved =
+      allChainConceptIds.length > 0 &&
+      allChainConceptIds.every((id) => savedConceptIds.has(id));
+
+    try {
+      if (allSaved) {
+        await api.unsavePromptChain(rootId);
+        setSavedConceptIds((prev) => {
+          const next = new Set(prev);
+          allChainConceptIds.forEach((id) => next.delete(id));
+          return next;
+        });
+        setSavedChainRootIds((prev) => {
+          const next = new Set(prev);
+          next.delete(rootId);
+          return next;
+        });
+        setNotice({
+          message: "Unstarred all steps in this prompt.",
+          tone: "info",
+        });
+      } else {
+        await api.savePromptChain(rootId);
+        setSavedConceptIds((prev) => {
+          const next = new Set(prev);
+          allChainConceptIds.forEach((id) => next.add(id));
+          return next;
+        });
+        setSavedChainRootIds((prev) => new Set(prev).add(rootId));
+        setNotice({
+          message: "Saved all steps under this prompt ⭐",
+          tone: "info",
+        });
+      }
+    } catch (err) {
+      console.error("Failed to toggle save prompt chain:", err);
+      setNotice({
+        message: extractErrorMessage(err, "Could not update saved prompt chain."),
+        tone: "error",
+      });
+    }
+  };
+
   // 7. Export PDF Design Brief
   const handleExportBrief = async (concept: ConceptImage) => {
     try {
@@ -913,6 +1045,10 @@ export default function DesignStudioPage() {
       onRoomChange={setActiveRoom}
       isArchiveCollapsed={isArchiveCollapsed}
       onToggleArchiveCollapse={() => setIsArchiveCollapsed((v) => !v)}
+      savedChainRootIds={savedChainRootIds}
+      onToggleSaveChain={handleToggleSaveChain}
+      savedConceptIds={savedConceptIds}
+      onToggleSaveConcept={handleToggleSaveConcept}
       rightActions={
         <div className="flex items-center gap-2">
           {activeGeneration && !composerExpanded && (
@@ -1399,14 +1535,6 @@ export default function DesignStudioPage() {
                         </button>
                         <button
                           type="button"
-                          onClick={() => setBrushTargetConcept(selectedConcept)}
-                          className="rounded-xl border border-atelier-border bg-luxury-ivory p-2 text-luxury-espresso hover:border-luxury-burgundy hover:bg-luxury-sidebar transition-colors"
-                          title="Precision inpaint brush"
-                        >
-                          <Paintbrush className="h-3.5 w-3.5 text-luxury-burgundy" />
-                        </button>
-                        <button
-                          type="button"
                           onClick={() => {
                             setVirtualFittingIndex(selectedConceptIndex);
                             setVirtualFittingConcept(selectedConcept);
@@ -1435,62 +1563,38 @@ export default function DesignStudioPage() {
                         >
                           <Bookmark className="h-3.5 w-3.5 text-luxury-burgundy" />
                         </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (selectedConcept && activeGeneration) {
+                              handleToggleSaveConcept(
+                                selectedConcept.concept_image_id,
+                                activeGeneration.generation_id
+                              );
+                            }
+                          }}
+                          className={`rounded-xl border p-2 transition-colors ${
+                            selectedConcept && savedConceptIds.has(selectedConcept.concept_image_id)
+                              ? "border-amber-400 bg-amber-500/10 text-amber-500 shadow-2xs"
+                              : "border-atelier-border bg-luxury-ivory text-luxury-espresso hover:border-luxury-burgundy hover:bg-luxury-sidebar"
+                          }`}
+                          title={
+                            selectedConcept && savedConceptIds.has(selectedConcept.concept_image_id)
+                              ? "Step Saved in Best Results ⭐ (click to unstar)"
+                              : "Save this step under this prompt ⭐"
+                          }
+                        >
+                          <Star
+                            className={`h-3.5 w-3.5 ${
+                              selectedConcept && savedConceptIds.has(selectedConcept.concept_image_id)
+                                ? "fill-amber-400 text-amber-500"
+                                : "text-luxury-burgundy hover:text-amber-500"
+                            }`}
+                          />
+                        </button>
                       </>
                     )}
                   </div>
-                </div>
-
-                {/* Docked Fast Refinement Strip */}
-                <div className="max-w-2xl mx-auto rounded-2xl border border-atelier-border bg-luxury-card/90 p-4 space-y-3 shadow-xs">
-                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                    <span className="font-medium text-luxury-espresso flex items-center gap-1.5">
-                      <Sparkles className="h-3.5 w-3.5 text-luxury-burgundy" />
-                      Quick Refinement · Look {selectedConceptIndex}
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => setActiveRoom("tailor")}
-                      className="text-[11px] font-semibold text-luxury-burgundy hover:underline flex items-center gap-1"
-                    >
-                      Open Tailor&apos;s Bench for deep edits &rarr;
-                    </button>
-                  </div>
-
-                  <form
-                    onSubmit={(e) => {
-                      e.preventDefault();
-                      handleSubmitFeedback();
-                    }}
-                    className="flex items-center gap-2 rounded-full border border-atelier-border bg-luxury-ivory px-4 py-1.5 focus-within:border-luxury-burgundy"
-                  >
-                    <MessageSquare className="h-4 w-4 text-luxury-cocoa shrink-0" />
-                    <input
-                      type="text"
-                      value={feedbackInput}
-                      onChange={(e) => setFeedbackInput(e.target.value)}
-                      disabled={isBusy}
-                      placeholder="Type a quick tweak (e.g. “Add a silk sash” or “Shorten hemlines”)..."
-                      className="flex-1 min-w-0 bg-transparent text-sm text-luxury-espresso placeholder:text-luxury-cocoa/65 focus:outline-none py-1"
-                    />
-                    <AtelierButton
-                      type="submit"
-                      variant="primary"
-                      size="sm"
-                      disabled={!feedbackInput.trim() || isBusy}
-                    >
-                      {isRefining ? (
-                        <>
-                          <Loader2 className="h-3.5 w-3.5 mr-1 animate-spin" />
-                          Refining
-                        </>
-                      ) : (
-                        <>
-                          Apply
-                          <Send className="h-3.5 w-3.5 ml-1.5" />
-                        </>
-                      )}
-                    </AtelierButton>
-                  </form>
                 </div>
               </div>
             )}
@@ -1652,16 +1756,6 @@ export default function DesignStudioPage() {
                         Couture Alterations
                       </h2>
                     </div>
-
-                    <button
-                      type="button"
-                      onClick={() => setBrushTargetConcept(selectedConcept)}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-medium border border-luxury-burgundy/30 bg-luxury-burgundy-soft/80 text-luxury-burgundy hover:bg-luxury-burgundy hover:text-white transition-all shadow-2xs cursor-pointer"
-                      title="Launch inpainting brush"
-                    >
-                      <Paintbrush className="h-3 w-3" />
-                      <span>Precision Brush</span>
-                    </button>
                   </div>
 
                   {/* Fine Champagne Hairline Separator */}
@@ -1780,42 +1874,41 @@ export default function DesignStudioPage() {
                   {/* Fine Champagne Hairline Separator */}
                   <div className="h-px bg-atelier-border-subtle/60" />
 
-                  {/* 4. CREATIVE DIRECTION - Editorial Writing Area */}
-                  <div className="space-y-3">
-                    <span className="text-[10px] uppercase tracking-[0.2em] font-semibold text-luxury-burgundy block">
-                      Creative Direction
-                    </span>
+                  {/* 4. DEDICATED QUICK REFINEMENT & CREATIVE DIRECTION */}
+                  <div className="space-y-3 pt-1">
+                    <div className="flex items-center justify-between">
+                      <span className="text-[10px] uppercase tracking-[0.2em] font-semibold text-luxury-burgundy flex items-center gap-1.5">
+                        <Sparkles className="h-3.5 w-3.5 text-luxury-burgundy" />
+                        Quick Refinement &amp; Creative Direction
+                      </span>
+                      <span className="text-[11px] text-luxury-cocoa/75 font-medium">
+                        Look № 0{selectedConceptIndex}
+                      </span>
+                    </div>
 
                     <form
                       onSubmit={(e) => {
                         e.preventDefault();
                         handleSubmitFeedback();
                       }}
-                      className="space-y-4"
+                      className="space-y-3"
                     >
-                      <textarea
-                        rows={3}
-                        value={feedbackInput}
-                        onChange={(e) => setFeedbackInput(e.target.value)}
-                        disabled={isBusy}
-                        placeholder="Describe your creative direction (e.g. Sculpt the waistline with a fluid bias drape, deepen the lapel fold)..."
-                        className="w-full bg-transparent border-b border-atelier-border pb-2 text-xs text-luxury-espresso placeholder:text-luxury-cocoa/45 focus:outline-none focus:border-luxury-burgundy resize-none transition-colors leading-relaxed"
-                      />
-                      <div className="flex items-center justify-between pt-1">
-                        <button
-                          type="button"
-                          onClick={() => setActiveRoom("stage")}
-                          className="text-xs text-luxury-cocoa hover:text-luxury-espresso flex items-center gap-1.5 font-medium transition-colors cursor-pointer"
-                        >
-                          <ArrowLeft className="h-3.5 w-3.5" />
-                          The Grand Stage
-                        </button>
+                      <div className="flex items-center gap-2 rounded-2xl border border-atelier-border bg-luxury-ivory/80 dark:bg-[#1C1616]/80 px-3.5 py-2 focus-within:border-luxury-burgundy focus-within:ring-1 focus-within:ring-luxury-burgundy/40 shadow-xs transition-all">
+                        <MessageSquare className="h-4 w-4 text-luxury-cocoa shrink-0" />
+                        <input
+                          type="text"
+                          value={feedbackInput}
+                          onChange={(e) => setFeedbackInput(e.target.value)}
+                          disabled={isBusy}
+                          placeholder="Type a quick tweak (e.g. “Make it sleeveless”, “Add a silk sash”, “Shorten hemlines”)..."
+                          className="flex-1 min-w-0 bg-transparent text-xs sm:text-sm text-luxury-espresso placeholder:text-luxury-cocoa/55 focus:outline-none py-0.5"
+                        />
                         <AtelierButton
                           type="submit"
                           variant="primary"
                           size="sm"
                           disabled={!feedbackInput.trim() || isBusy}
-                          className="px-5 py-2 text-xs shadow-hairline"
+                          className="px-4 py-1.5 text-xs shadow-hairline shrink-0"
                         >
                           {isRefining ? (
                             <>
@@ -1824,10 +1917,31 @@ export default function DesignStudioPage() {
                             </>
                           ) : (
                             <>
-                              Apply Revision &rarr;
+                              Apply Revision
+                              <Send className="h-3.5 w-3.5 ml-1.5" />
                             </>
                           )}
                         </AtelierButton>
+                      </div>
+
+                      <div className="flex items-center justify-between pt-1 text-xs">
+                        <button
+                          type="button"
+                          onClick={() => setActiveRoom("stage")}
+                          className="text-luxury-cocoa hover:text-luxury-espresso flex items-center gap-1.5 font-medium transition-colors cursor-pointer"
+                        >
+                          <ArrowLeft className="h-3.5 w-3.5" />
+                          The Grand Stage
+                        </button>
+                        {feedbackInput && (
+                          <button
+                            type="button"
+                            onClick={() => setFeedbackInput("")}
+                            className="text-[11px] text-luxury-cocoa/60 hover:text-luxury-burgundy cursor-pointer"
+                          >
+                            Clear
+                          </button>
+                        )}
                       </div>
                     </form>
                   </div>
@@ -2110,6 +2224,43 @@ export default function DesignStudioPage() {
                         <p className="text-[11px] text-luxury-cocoa mt-0.5">Curate into collection moodboard</p>
                       </div>
                     </button>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (selectedConcept && activeGeneration) {
+                          handleToggleSaveConcept(
+                            selectedConcept.concept_image_id,
+                            activeGeneration.generation_id
+                          );
+                        }
+                      }}
+                      className={`flex flex-col items-start gap-2 rounded-2xl border p-4 text-left transition-all shadow-2xs group ${
+                        selectedConcept && savedConceptIds.has(selectedConcept.concept_image_id)
+                          ? "border-amber-400/80 bg-amber-500/10"
+                          : "border-atelier-border bg-luxury-ivory hover:border-luxury-burgundy hover:bg-luxury-sidebar"
+                      }`}
+                    >
+                      <span className={`flex h-8 w-8 items-center justify-center rounded-xl transition-transform group-hover:scale-105 ${
+                        selectedConcept && savedConceptIds.has(selectedConcept.concept_image_id)
+                          ? "bg-amber-400/20 text-amber-500"
+                          : "bg-luxury-burgundy-soft text-luxury-burgundy"
+                      }`}>
+                        <Star className={`h-4 w-4 ${selectedConcept && savedConceptIds.has(selectedConcept.concept_image_id) ? "fill-amber-400 text-amber-500" : ""}`} />
+                      </span>
+                      <div>
+                        <p className="text-xs font-semibold text-luxury-espresso">
+                          {selectedConcept && savedConceptIds.has(selectedConcept.concept_image_id)
+                            ? "Step Saved in Prompt ⭐"
+                            : "Save Step in Prompt"}
+                        </p>
+                        <p className="text-[11px] text-luxury-cocoa mt-0.5">
+                          {selectedConcept && savedConceptIds.has(selectedConcept.concept_image_id)
+                            ? "This alteration is kept in your saved prompt collection"
+                            : "Bookmark this alteration under this prompt brief"}
+                        </p>
+                      </div>
+                    </button>
                   </div>
                 </div>
 
@@ -2253,20 +2404,6 @@ export default function DesignStudioPage() {
                   </div>
 
                   <div className="flex items-center gap-2">
-                    <AtelierButton
-                      variant="outline"
-                      size="sm"
-                      onClick={() => {
-                        const target = activeGeneration.concepts[lightboxIndex];
-                        setLightboxIndex(null);
-                        setSelectedConceptId(target.concept_image_id);
-                        setBrushTargetConcept(target);
-                      }}
-                    >
-                      <Paintbrush className="h-3.5 w-3.5 mr-1 text-luxury-burgundy" />
-                      Brush
-                    </AtelierButton>
-
                     <AtelierButton
                       variant="outline"
                       size="sm"

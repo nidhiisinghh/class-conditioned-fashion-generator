@@ -7,6 +7,7 @@ import type { FashionLookId } from "@/components/landing/FashionArtwork";
 
 const PREVIEW_SESSION_KEY = "weave_preview_session";
 const PREFS_PREFIX = "weave_studio_prefs_";
+let inFlightSessionCheck: Promise<boolean> | null = null;
 
 const DEFAULT_PREVIEW_USER: User = {
   id: "preview-studio-user",
@@ -293,33 +294,57 @@ export const useAuthStore = create<AuthState>((set, get) => ({
       return true;
     }
 
-    set({ isLoading: true });
-    try {
-      const data = await api.refreshSession();
-      const savedPrefs = loadUserPreferences(data.user.id);
-      const userWithPrefs: User = {
-        ...data.user,
-        studio_vibe: savedPrefs.studio_vibe || "burgundy-dress",
-        design_focus: savedPrefs.design_focus || "Everyday Capsule",
-      };
-      set({
-        user: userWithPrefs,
-        isAuthenticated: true,
-        isLoading: false,
-        isInitialized: true,
-        error: null,
-      });
-      return true;
-    } catch {
-      setAccessToken(null);
-      set({
-        user: null,
-        isAuthenticated: false,
-        isLoading: false,
-        isInitialized: true,
-      });
-      return false;
+    if (inFlightSessionCheck) {
+      return inFlightSessionCheck;
     }
+
+    set({ isLoading: true });
+    inFlightSessionCheck = (async () => {
+      try {
+        const data = await api.refreshSession();
+        const savedPrefs = loadUserPreferences(data.user.id);
+        const userWithPrefs: User = {
+          ...data.user,
+          studio_vibe: savedPrefs.studio_vibe || "burgundy-dress",
+          design_focus: savedPrefs.design_focus || "Everyday Capsule",
+        };
+        set({
+          user: userWithPrefs,
+          isAuthenticated: true,
+          isLoading: false,
+          isInitialized: true,
+          error: null,
+        });
+        return true;
+      } catch (err: unknown) {
+        const isUnauthorized =
+          axios.isAxiosError(err) &&
+          (err.response?.status === 401 || err.response?.status === 403);
+
+        if (isUnauthorized) {
+          setAccessToken(null);
+          set({
+            user: null,
+            isAuthenticated: false,
+            isLoading: false,
+            isInitialized: true,
+          });
+          return false;
+        }
+
+        // On transient network errors, timeouts, or backend reloads, retain existing session state
+        const wasAuthenticated = get().isAuthenticated;
+        set({
+          isLoading: false,
+          isInitialized: true,
+        });
+        return wasAuthenticated;
+      } finally {
+        inFlightSessionCheck = null;
+      }
+    })();
+
+    return inFlightSessionCheck;
   },
 
   clearError: () => set({ error: null }),

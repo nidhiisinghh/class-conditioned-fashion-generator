@@ -62,8 +62,8 @@ class GenerationRepository:
             style_alignment_score=style_alignment_score,
         )
         self.db.add(score)
+        concept.score = score
         self.db.commit()
-        self.db.refresh(concept)
         return concept
 
     def get_generation_by_id(self, generation_id: str) -> Optional[Generation]:
@@ -103,7 +103,7 @@ class GenerationRepository:
         self.db.refresh(event)
         return event
 
-    def get_recent_by_user(self, user_id: str, limit: int = 20) -> List[Generation]:
+    def get_recent_by_user(self, user_id: str, limit: int = 500) -> List[Generation]:
         return (
             self.db.query(Generation)
             .options(selectinload(Generation.concepts).joinedload(ConceptImage.score))

@@ -88,14 +88,25 @@ def parse_args():
     parser.add_argument(
         "--max_train_steps",
         type=int,
-        default=3000,
+        default=3500,
         help="Total number of training steps. If provided, overrides epochs.",
     )
     parser.add_argument(
         "--learning_rate",
         type=float,
         default=1e-4,
-        help="Learning rate for LoRA parameters.",
+        help="Learning rate for UNet LoRA parameters.",
+    )
+    parser.add_argument(
+        "--text_encoder_lr",
+        type=float,
+        default=1.5e-5,
+        help="Learning rate for CLIP text encoder LoRA parameters.",
+    )
+    parser.add_argument(
+        "--freeze_text_encoder",
+        action="store_true",
+        help="If set, freezes CLIP text encoder instead of attaching LoRA adapters.",
     )
     parser.add_argument(
         "--lr_scheduler",
@@ -106,19 +117,19 @@ def parse_args():
     parser.add_argument(
         "--lr_warmup_steps",
         type=int,
-        default=100,
+        default=120,
         help="Number of steps for the warmup in lr scheduler.",
     )
     parser.add_argument(
         "--lora_r",
         type=int,
-        default=16,
+        default=32,
         help="LoRA rank dimension r.",
     )
     parser.add_argument(
         "--lora_alpha",
         type=int,
-        default=32,
+        default=64,
         help="LoRA alpha scaling factor.",
     )
     parser.add_argument(
@@ -155,7 +166,7 @@ def parse_args():
     parser.add_argument(
         "--max_samples",
         type=int,
-        default=6000,
+        default=12000,
         help="Maximum balanced dataset samples to use for LoRA fine-tuning.",
     )
     parser.add_argument(
@@ -230,19 +241,32 @@ def main():
     # Enable gradient checkpointing to save VRAM on Colab T4
     unet.enable_gradient_checkpointing()
 
-    # 2. Inject LoRA adapters into UNet cross-attention modules
-    logger.info(f"Setting up LoRA adapters (rank={args.lora_r}, alpha={args.lora_alpha})...")
+    # 2. Inject LoRA adapters into UNet cross-attention + projection modules (and CLIP Text Encoder)
+    logger.info(f"Setting up UNet LoRA adapters (rank={args.lora_r}, alpha={args.lora_alpha})...")
     lora_config = LoraConfig(
         r=args.lora_r,
         lora_alpha=args.lora_alpha,
         init_lora_weights="gaussian",
-        target_modules=["to_k", "to_q", "to_v", "to_out.0"],
+        target_modules=["to_k", "to_q", "to_v", "to_out.0", "proj_in", "proj_out"],
         lora_dropout=args.lora_dropout,
     )
     unet = get_peft_model(unet, lora_config)
     unet.print_trainable_parameters()
 
-    # Setup cast precision
+    train_te = not args.freeze_text_encoder
+    if train_te:
+        logger.info("Setting up Text Encoder LoRA adapters (rank=8, alpha=16) for fashion vocabulary alignment...")
+        te_lora_config = LoraConfig(
+            r=8,
+            lora_alpha=16,
+            init_lora_weights="gaussian",
+            target_modules=["q_proj", "k_proj", "v_proj", "out_proj"],
+            lora_dropout=args.lora_dropout,
+        )
+        text_encoder = get_peft_model(text_encoder, te_lora_config)
+        text_encoder.print_trainable_parameters()
+
+    # Setup cast precision (keep trainable adapters in float32 for AMP GradScaler stability)
     weight_dtype = torch.float32
     if accelerator.mixed_precision == "fp16":
         weight_dtype = torch.float16
@@ -250,12 +274,15 @@ def main():
         weight_dtype = torch.bfloat16
 
     vae.to(accelerator.device, dtype=weight_dtype)
-    text_encoder.to(accelerator.device, dtype=weight_dtype)
+    if not train_te:
+        text_encoder.to(accelerator.device, dtype=weight_dtype)
 
     # 3. Setup Optimizer & Dataset
+    param_groups = [{"params": filter(lambda p: p.requires_grad, unet.parameters()), "lr": args.learning_rate}]
+    if train_te:
+        param_groups.append({"params": filter(lambda p: p.requires_grad, text_encoder.parameters()), "lr": args.text_encoder_lr})
     optimizer = torch.optim.AdamW(
-        filter(lambda p: p.requires_grad, unet.parameters()),
-        lr=args.learning_rate,
+        param_groups,
         betas=(0.9, 0.999),
         weight_decay=1e-2,
         eps=1e-08,
@@ -265,6 +292,7 @@ def main():
         data_dir=args.data_dir,
         tokenizer=tokenizer,
         size=args.resolution,
+        pad_to_square=True,
         max_samples=args.max_samples,
         caption_dropout=args.caption_dropout,
     )
@@ -290,9 +318,14 @@ def main():
     )
 
     # Prepare for accelerator
-    unet, optimizer, train_dataloader, lr_scheduler = accelerator.prepare(
-        unet, optimizer, train_dataloader, lr_scheduler
-    )
+    if train_te:
+        unet, text_encoder, optimizer, train_dataloader, lr_scheduler = accelerator.prepare(
+            unet, text_encoder, optimizer, train_dataloader, lr_scheduler
+        )
+    else:
+        unet, optimizer, train_dataloader, lr_scheduler = accelerator.prepare(
+            unet, optimizer, train_dataloader, lr_scheduler
+        )
 
     # 4. Handle Auto-Resume from Checkpoint (Google Drive resilience)
     global_step = 0
@@ -329,10 +362,13 @@ def main():
 
     for epoch in range(first_epoch, args.num_train_epochs):
         unet.train()
+        if train_te:
+            text_encoder.train()
         train_loss = 0.0
 
         for step, batch in enumerate(train_dataloader):
-            with accelerator.accumulate(unet):
+            ctx = accelerator.accumulate(unet, text_encoder) if train_te else accelerator.accumulate(unet)
+            with ctx:
                 # Encode pixel values to latent space with frozen VAE
                 latents = vae.encode(batch["pixel_values"].to(dtype=weight_dtype)).latent_dist.sample()
                 latents = latents * vae.config.scaling_factor
@@ -353,11 +389,10 @@ def main():
                 # Add noise to the latents according to the noise magnitude at each timestep
                 noisy_latents = noise_scheduler.add_noise(latents, noise, timesteps)
 
-                # Get the text embedding for conditioning
-                encoder_hidden_states = text_encoder(batch["input_ids"])[0]
-
-                # Predict the noise residual
-                model_pred = unet(noisy_latents, timesteps, encoder_hidden_states).sample
+                # Get the text embedding & predict noise residual inside AMP autocast
+                with accelerator.autocast():
+                    encoder_hidden_states = text_encoder(batch["input_ids"])[0]
+                    model_pred = unet(noisy_latents, timesteps, encoder_hidden_states).sample
 
                 # Compute loss (MSE with Min-SNR weighting)
                 if noise_scheduler.config.prediction_type == "epsilon":
@@ -384,7 +419,12 @@ def main():
 
                 accelerator.backward(loss)
                 if accelerator.sync_gradients:
-                    accelerator.clip_grad_norm_(unet.parameters(), 1.0)
+                    params_to_clip = (
+                        list(unet.parameters()) + list(text_encoder.parameters())
+                        if train_te
+                        else unet.parameters()
+                    )
+                    accelerator.clip_grad_norm_(params_to_clip, 1.0)
                 optimizer.step()
                 lr_scheduler.step()
                 optimizer.zero_grad()
@@ -408,13 +448,18 @@ def main():
             if global_step >= args.max_train_steps:
                 break
 
-    # 6. Save Final Trained LoRA Adapter
+    # 6. Save Final Trained LoRA Adapter (UNet + optional Text Encoder)
     accelerator.wait_for_everyone()
     if accelerator.is_main_process:
         unwrapped_unet = accelerator.unwrap_model(unet)
         final_lora_dir = os.path.join(args.output_dir, "final_fashion_lora")
         os.makedirs(final_lora_dir, exist_ok=True)
         unwrapped_unet.save_pretrained(final_lora_dir)
+        if train_te:
+            te_dir = os.path.join(final_lora_dir, "text_encoder_lora")
+            os.makedirs(te_dir, exist_ok=True)
+            accelerator.unwrap_model(text_encoder).save_pretrained(te_dir)
+            logger.info(f"Saved Text Encoder LoRA adapter to {te_dir}")
         logger.info(f"Successfully saved final Fashion LoRA adapter to {final_lora_dir}")
         print(f"\n[DONE] Fashion LoRA trained and saved to: {final_lora_dir}")
         print(f"File contents in final dir: {os.listdir(final_lora_dir)}")

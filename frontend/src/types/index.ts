@@ -270,7 +270,54 @@ export interface TryOnResponse {
   created_at: string;
 }
 
+export interface SavedLookItem {
+  id: string;
+  concept_image_id: string;
+  image_url: string;
+  generation_id: string;
+  notes?: string | null;
+  created_at: string;
+  category: string;
+  color?: string | null;
+  fabric?: string | null;
+  style?: string | null;
+  mood?: string | null;
+  prompt?: string | null;
+  brief_text?: string | null;
+  structured_brief?: Record<string, any>;
+}
+
 // The 12 clothing categories understood directly by the model
+export interface PromptChainImage {
+  concept_image_id: string;
+  url: string;
+  seed?: number | null;
+}
+
+export interface SavedPromptStep {
+  generation_id: string;
+  step_number: number;
+  prompt: string;
+  operation_type: string;
+  created_at: string;
+  images: PromptChainImage[];
+}
+
+export interface SavedPromptChainItem {
+  id: string;
+  root_generation_id: string;
+  title: string;
+  category: string;
+  fabric?: string | null;
+  color?: string | null;
+  created_at: string;
+  notes?: string | null;
+  total_steps: number;
+  total_chain_steps: number;
+  latest_generation_id: string;
+  steps: SavedPromptStep[];
+}
+
 export const SUPPORTED_CATEGORIES = [
   "Dress",
   "Coat",

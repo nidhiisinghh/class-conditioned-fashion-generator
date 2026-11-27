@@ -41,6 +41,10 @@ FASHION_COLOR_PALETTES: Dict[str, Tuple[Tuple[int, int, int], Tuple[int, int, in
     "cobalt": ((0, 71, 171), (0, 35, 100)),
     "lavender": ((176, 156, 214), (124, 104, 170)),
     "burgundy": ((118, 16, 36), (70, 8, 20)),
+    "deep burgundy": ((104, 14, 32), (62, 8, 18)),
+    "grand cru": ((118, 16, 36), (70, 8, 20)),
+    "midnight": ((16, 24, 52), (8, 12, 32)),
+    "warm ivory": ((248, 243, 232), (218, 210, 195)),
     "olive": ((107, 134, 48), (68, 88, 26)),
     "olive green": ((98, 126, 44), (62, 82, 24)),
     "charcoal": ((58, 58, 60), (28, 28, 30)),
@@ -96,7 +100,41 @@ FASHION_COLOR_PALETTES: Dict[str, Tuple[Tuple[int, int, int], Tuple[int, int, in
     "silver": ((196, 200, 206), (144, 148, 156)),
     "grey": ((124, 126, 130), (84, 86, 90)),
     "gray": ((124, 126, 130), (84, 86, 90)),
+    "slate": ((112, 128, 144), (70, 80, 92)),
+    "tan": ((210, 180, 140), (160, 130, 95)),
+    "khaki": ((195, 176, 145), (145, 130, 105)),
+    "mauve": ((224, 176, 255), (160, 120, 190)),
+    "lilac": ((200, 162, 200), (150, 115, 150)),
+    "turquoise": ((64, 224, 208), (30, 160, 150)),
+    "cyan": ((0, 200, 200), (0, 140, 140)),
+    "aqua": ((0, 255, 255), (0, 180, 180)),
+    "salmon": ((250, 128, 114), (190, 85, 75)),
+    "peach": ((255, 218, 185), (205, 165, 135)),
+    "rust": ((183, 65, 14), (130, 42, 8)),
+    "amber": ((255, 191, 0), (190, 140, 0)),
+    "lemon": ((255, 247, 0), (195, 188, 0)),
+    "mustard": ((225, 173, 1), (165, 125, 0)),
+    "taupe": ((179, 139, 109), (130, 98, 75)),
+    "mint": ((152, 255, 152), (105, 195, 105)),
+    "baby blue": ((137, 207, 240), (95, 155, 185)),
+    "powder blue": ((176, 224, 230), (125, 170, 175)),
+    "dark blue": ((0, 0, 139), (0, 0, 80)),
+    "light blue": ((173, 216, 230), (120, 165, 180)),
 }
+
+
+def _palette_for(key: Optional[str]) -> Tuple[Tuple[int, int, int], Tuple[int, int, int]]:
+    """Safe fashion palette lookup with substring matching and ivory fallback."""
+    raw = (key or "").lower().strip()
+    if not raw:
+        return FASHION_COLOR_PALETTES["ivory"]
+    if raw in FASHION_COLOR_PALETTES:
+        return FASHION_COLOR_PALETTES[raw]
+    for candidate in sorted(FASHION_COLOR_PALETTES.keys(), key=len, reverse=True):
+        if candidate in raw:
+            return FASHION_COLOR_PALETTES[candidate]
+    logger.warning(f"No palette for {key!r}; falling back to ivory")
+    return FASHION_COLOR_PALETTES["ivory"]
 
 EDITORIAL_COLORWAYS: Dict[str, List[str]] = {
     "breezy seasonal": ["ivory", "sage", "blush", "sky blue", "beige", "lavender", "cream", "olive"],
@@ -202,14 +240,37 @@ class GenerationService:
 
     def connect_remote(self, url: str) -> Dict[str, Any]:
         """Verifies a Colab/GPU tunnel URL and pushes the trained Fashion LoRA adapter if needed."""
-        clean_url = url.strip().rstrip("/")
-        if not clean_url.startswith(("http://", "https://")):
-            raise ValueError("Remote URL must start with https:// or http://")
+        import time
+        from urllib.parse import urlparse
 
-        with httpx.Client(timeout=30.0) as client:
-            health_resp = client.get(f"{clean_url}/health")
-            health_resp.raise_for_status()
-            info = health_resp.json()
+        raw_url = url.strip().rstrip("/")
+        if not raw_url.startswith(("http://", "https://")):
+            raise ValueError("Remote URL must start with https:// or http://")
+        parsed = urlparse(raw_url)
+        if not parsed.netloc:
+            raise ValueError("Invalid remote URL: missing hostname.")
+        clean_url = f"{parsed.scheme}://{parsed.netloc}"
+
+        info: Dict[str, Any] = {}
+        last_exc: Optional[Exception] = None
+        with httpx.Client(timeout=30.0, follow_redirects=True) as client:
+            for attempt in range(4):
+                try:
+                    health_resp = client.get(f"{clean_url}/health")
+                    if health_resp.status_code in (502, 503, 504, 530) and attempt < 3:
+                        time.sleep(1.5 * (attempt + 1))
+                        continue
+                    health_resp.raise_for_status()
+                    info = health_resp.json()
+                    last_exc = None
+                    break
+                except (httpx.HTTPError, ValueError) as exc:
+                    last_exc = exc
+                    if attempt < 3:
+                        time.sleep(1.5 * (attempt + 1))
+                        continue
+            if last_exc is not None:
+                raise last_exc
 
             # Automatically push local trained Fashion LoRA weights if the remote worker doesn't have them loaded yet
             if not info.get("lora_loaded") and (self.lora_dir / "adapter_model.safetensors").exists():
@@ -268,10 +329,17 @@ class GenerationService:
                     if resp.status_code in (500, 502, 503, 504) and attempt == 0:
                         logger.warning(f"Transient HTTP {resp.status_code} from Colab worker on {path}; retrying once...")
                         continue
-                    if 400 <= resp.status_code < 500:
+                    if resp.status_code >= 400:
+                        err_detail = resp.text[:300]
+                        try:
+                            err_json = resp.json()
+                            if isinstance(err_json, dict) and "detail" in err_json:
+                                err_detail = str(err_json["detail"])
+                        except Exception:
+                            pass
                         raise HTTPException(
                             status_code=502,
-                            detail=f"Colab GPU worker rejected request ({resp.status_code}): {resp.text[:240]}",
+                            detail=f"Colab GPU worker error ({resp.status_code}): {err_detail}",
                         )
                     resp.raise_for_status()
                     return resp.json()
@@ -325,6 +393,14 @@ class GenerationService:
                 logger.info("Fashion LoRA weights injected successfully.")
             except Exception as exc:
                 logger.warning(f"Could not inject Fashion LoRA into pipeline ({exc}); continuing with base UNet.")
+            te_dir = self.lora_dir / "text_encoder_lora"
+            if (te_dir / "adapter_model.safetensors").exists() and not hasattr(pipe.text_encoder, "peft_config"):
+                try:
+                    from peft import PeftModel
+                    pipe.text_encoder = PeftModel.from_pretrained(pipe.text_encoder, str(te_dir))
+                    logger.info(f"Text Encoder LoRA weights injected from {te_dir}.")
+                except Exception as exc:
+                    logger.warning(f"Could not inject Text Encoder LoRA ({exc}); continuing.")
         else:
             logger.warning(f"LoRA directory {self.lora_dir} not found. Running with base SD 1.5.")
 
@@ -533,6 +609,25 @@ class GenerationService:
             scribble = ImageEnhance.Contrast(edges).enhance(2.5)
         return scribble.convert("RGB")
 
+    @staticmethod
+    def _expand_sd_color(color: str) -> str:
+        """Expands studio colorway names into unambiguous SD 1.5 color descriptors."""
+        raw = (color or "").strip()
+        if not raw:
+            return ""
+        low = raw.lower()
+        mapping = {
+            "forest": "dark forest green",
+            "forest green": "dark forest green",
+            "grand cru": "deep burgundy wine",
+            "midnight": "midnight navy blue",
+            "midnight navy": "midnight navy blue",
+            "warm ivory": "warm ivory cream",
+            "obsidian": "obsidian black",
+            "camel": "warm camel tan",
+        }
+        return mapping.get(low, raw)
+
     def _build_prompt(
         self,
         brief: Dict[str, Any],
@@ -542,22 +637,44 @@ class GenerationService:
         category = str(brief.get("category") or "garment")
         cat_lower = category.lower().strip()
         style = str(brief.get("style") or "").strip()
-        color = str(brief.get("color") or "").strip()
+        color_raw = str(brief.get("color") or "").strip()
+        color = self._expand_sd_color(color_raw)
         fabric = str(brief.get("fabric") or "").strip()
         raw_desc = str(brief.get("user_description") or "").strip()
+
         clean_desc = re.sub(
             r"\b(?:no|without|not|avoid|excluding?)\s+(?:faces?|heads?|models?|people|humans?|[a-z]+)\b",
             "",
             raw_desc,
             flags=re.IGNORECASE,
         ).strip(" ,.")
-        # Strip non-visual occasion tails ("for an evening gallery celebration") so SD focuses on the garment, not an event scene
+        # Strip trailing clarification parentheticals like "(Top)" and conversational lead-ins
+        clean_desc = re.sub(r"\s*\([a-zA-Z\s]+\)\s*$", "", clean_desc).strip(" ,.")
         clean_desc = re.sub(
-            r",?\s*\bfor\s+(?:an?\s+)?(?:evening|gallery|celebration|party|wedding|dinner|gala|date|brunch|office|work|vacation|outing|occasion|event|night\s+out|birthday|reception)\b[^,.]*",
+            r"^(?:give\s+me|show\s+me|create|generate|design|make\s+me|looking\s+for|i\s+want|i\s+need)\s+",
             "",
             clean_desc,
             flags=re.IGNORECASE,
         ).strip(" ,.")
+        # Strip non-visual occasion/location/audience tails ("for a summer evening rooftop", "for formals for men")
+        clean_desc = re.sub(
+            r",?\s*\bfor\s+(?:an?\s+|the\s+)?(?:[a-z]+\s+){0,3}?(?:evening|gallery|rooftop|summer|winter|spring|fall|celebration|party|wedding|dinner|gala|date|brunch|office|work|vacation|outing|occasion|event|night\s+out|birthday|reception|formals?|beach|men|women|man|woman|ladies|gentlemen)\b[^,.]*",
+            "",
+            clean_desc,
+            flags=re.IGNORECASE,
+        ).strip(" ,.")
+        clean_desc = re.sub(r"\b(?:something)\s+", "", clean_desc, flags=re.IGNORECASE).strip(" ,.")
+        # Replace standalone studio alias words inside user phrasing with explicit SD color descriptors
+        for alias, expanded in (
+            ("grand cru", "deep burgundy"),
+            ("forest", "dark forest green"),
+            ("midnight", "midnight navy blue"),
+        ):
+            if alias == "forest" and re.search(r"\bforest\s+green\b", clean_desc, flags=re.IGNORECASE):
+                continue
+            if alias == "midnight" and re.search(r"\bmidnight\s+navy\b", clean_desc, flags=re.IGNORECASE):
+                continue
+            clean_desc = re.sub(r"\b" + re.escape(alias) + r"\b", expanded, clean_desc, flags=re.IGNORECASE)
 
         exclusions = [str(e).strip().lower() for e in (brief.get("negative_constraints") or []) if str(e).strip()]
         if any(e in {"sleeve", "sleeves"} for e in exclusions) or "sleeveless" in clean_desc.lower():
@@ -571,12 +688,27 @@ class GenerationService:
                 if bow_neg not in exclusions:
                     exclusions.append(bow_neg)
 
+        if color:
+            color_lower = color.lower().strip()
+            # Clean conflicting color tokens from user phrasing so prompt stays monochromatic
+            conflicting_colors = [
+                "obsidian", "black", "white", "ivory", "burgundy", "crimson", "red",
+                "emerald", "forest", "green", "midnight", "navy", "blue", "camel",
+                "beige", "tan", "brown", "cocoa", "terracotta", "pink", "yellow", "purple", "grey", "gray"
+            ]
+            for c_term in conflicting_colors:
+                if c_term not in color_lower and c_term in clean_desc.lower():
+                    clean_desc = re.sub(r"\b" + re.escape(c_term) + r"\b", "", clean_desc, flags=re.IGNORECASE)
+            clean_desc = re.sub(r"\s+", " ", clean_desc).strip(" ,.")
+
         attr_tokens = [t for t in (style, color, fabric, cat_lower) if t]
         attr_phrase = " ".join(attr_tokens)
         if clean_desc:
-            # Keep user phrasing intact; append explicit color/fabric/cut only if not already named
+            # Keep compact visual phrasing and ensure explicit color/fabric/category sit cleanly upfront
             missing = [t for t in (color, fabric, cat_lower) if t and t.lower() not in clean_desc.lower()]
-            core_subject = f"{clean_desc}, {' '.join(missing)}" if missing else clean_desc
+            core_subject = f"{attr_phrase}, {clean_desc}" if (attr_phrase and cat_lower == "top" and "top" not in clean_desc.lower()) else (
+                f"{clean_desc}, {' '.join(missing)}" if missing else clean_desc
+            )
         else:
             core_subject = attr_phrase
 
@@ -587,18 +719,44 @@ class GenerationService:
                 "polka", "embroidered", "graphic", "tie-dye", "botanical", "hawaiian"
             )
         )
+        is_suit_or_set = any(
+            s in cat_lower or s in core_subject.lower()
+            for s in ("suit", "tuxedo", "two-piece", "set", "co-ord", "blazer and pant", "trouser suit")
+        )
         if is_patterned:
             color_cue = f"{color} palette, " if color else ""
+        elif is_suit_or_set and color:
+            color_cue = f"monochromatic {color} colorway across all garments, matching {color} jacket and trousers, solid {color} tailoring, "
+            neg_list = ["mismatched colors", "two-tone colors", "mismatched jacket and trousers"]
+            if not any(b in color.lower() for b in ("black", "charcoal", "obsidian")):
+                neg_list.append("black trousers")
+            for neg_mismatch in neg_list:
+                if neg_mismatch not in exclusions:
+                    exclusions.append(neg_mismatch)
         else:
             color_cue = f"solid {color} colorway, " if color else ""
         sleeveless_cue = "sleeveless with open armholes, " if "sleeveless" in core_subject.lower() else ""
-        extra_neg_prefix = (", ".join(exclusions) + ", ") if exclusions else ""
 
         # If reference image already has a human model, preserve the model editorial context
         has_model = self._has_model_subject(base_image) if base_image is not None else False
+        view_angle_raw = str(brief.get("view_angle") or "").lower().strip()
+        view_angle_cue = ""
+        if "front" in view_angle_raw:
+            view_angle_cue = "symmetrical front view, "
+            if "back view" not in exclusions:
+                exclusions.extend(["back view", "rear view", "back pockets", "from behind", "open back"])
+        elif "back" in view_angle_raw or "rear" in view_angle_raw:
+            view_angle_cue = "back view from behind, "
+            if "front view" not in exclusions:
+                exclusions.extend(["front view", "front fly", "front zipper", "front buttons"])
+        elif "side" in view_angle_raw or "profile" in view_angle_raw:
+            view_angle_cue = "side profile view, "
+
+        extra_neg_prefix = (", ".join(exclusions) + ", ") if exclusions else ""
+
         if has_model:
             positive_prompt = (
-                f"high fashion editorial studio photograph of model wearing {core_subject}, "
+                f"{view_angle_cue}high fashion editorial studio photograph of model wearing {core_subject}, "
                 f"{color_cue}{sleeveless_cue}"
                 f"haute couture tailoring, sharp focus, refined detailing, photorealistic"
             )
@@ -608,34 +766,42 @@ class GenerationService:
             return positive_prompt, negative_prompt
 
         person_scene_neg = (
-            "human face, head, hair, person, model, woman, man, body, skin, arms, hands, legs, "
-            "outdoor, trees, street"
+            "human, person, model, woman, man, human face, head, skin, outdoor, trees, street"
         )
 
-        if cat_lower in {"pants", "shorts", "skirt", "shirt", "top", "sweater", "hoodie"}:
+        if cat_lower in {"top", "shirt", "sweater", "hoodie"}:
             positive_prompt = (
-                f"unworn garment only flat lay studio product photograph of {core_subject}, "
+                f"{view_angle_cue}unworn garment only flat lay studio product photograph of {core_subject}, "
+                f"single waist-length upper-body {cat_lower} blouse ONLY, no skirt, no lower dress, "
                 f"{color_cue}{sleeveless_cue}"
-                f"single {cat_lower} centered on plain off-white studio backdrop, "
-                f"full garment visible top to bottom hem, clean tailored silhouette, soft studio lighting, photorealistic"
+                f"full {cat_lower} centered on plain off-white studio backdrop, soft studio lighting, photorealistic"
+            )
+            negative_prompt = (
+                f"{extra_neg_prefix}dress, gown, evening gown, long dress, maxi dress, skirt, jumpsuit, trousers, pants, "
+                f"{person_scene_neg}, cropped collar, cut off sleeves, collage, blurry, text, watermark"
+            )
+            return positive_prompt, negative_prompt
+
+        if cat_lower in {"pants", "shorts", "skirt"}:
+            positive_prompt = (
+                f"{view_angle_cue}unworn garment only flat lay studio product photograph of {core_subject}, "
+                f"{color_cue}{sleeveless_cue}"
+                f"full {cat_lower} centered on plain off-white studio backdrop, soft studio lighting, photorealistic"
             )
             negative_prompt = (
                 f"{extra_neg_prefix}{person_scene_neg}, clothes rack, hanger, "
-                "folded cloth, towel, napkin, swatch, cropped, zoomed in, cut off, "
-                "multiple garments, collage, split screen, seam line, blurry, text, watermark, cartoon"
+                "close up, cropped, cut off hem, folded cloth, napkin, multiple garments, collage, blurry, text, watermark"
             )
             return positive_prompt, negative_prompt
 
         positive_prompt = (
-            f"unworn garment only ghost mannequin studio product photograph of {core_subject}, "
+            f"{view_angle_cue}unworn garment only ghost mannequin studio product photograph of {core_subject}, "
             f"{color_cue}{sleeveless_cue}"
-            f"single tailored {cat_lower} on invisible headless mannequin, plain light off-white studio backdrop, "
-            f"full garment visible neckline to bottom hem, symmetrical front view, soft studio daylight, photorealistic"
+            f"full {cat_lower} on headless mannequin, plain off-white studio backdrop, soft daylight, photorealistic"
         )
         negative_prompt = (
             f"{extra_neg_prefix}{person_scene_neg}, visible mannequin head, clothes rack, multiple garments, "
-            "cropped, close-up crop, zoomed in, cut off hem, "
-            "collage, split screen, seam line, blurry, text, watermark, cartoon"
+            "close up, cropped, cut off hem, cut off sleeves, collage, blurry, text, watermark"
         )
         return positive_prompt, negative_prompt
 
@@ -777,7 +943,6 @@ class GenerationService:
         )
 
     @staticmethod
-    @staticmethod
     def _has_model_subject(base_image: Image.Image) -> bool:
         """Detects if an image depicts a human model (legs, arms, neck, shoulders, face) vs a flat garment on a hanger."""
         try:
@@ -868,19 +1033,21 @@ class GenerationService:
         garment_desc = " ".join(t for t in (color, fabric, category) if t)
 
         if wants_sleeveless:
+            exclusions = [e for e in exclusions if e not in {"sleeveless", "bare arms", "open armholes", "bare forearms"}]
+            extra_neg = (", " + ", ".join(exclusions)) if exclusions else ""
             if has_model:
                 positive = (
-                    "bare naked arms, bare shoulders, smooth natural human skin on arms and shoulders, "
-                    "plain clean studio wall background around bare arms, photorealistic"
+                    "bare arms, bare shoulders, smooth natural human skin on arms and shoulders, "
+                    f"sleeveless {garment_desc} with clean open armholes, plain clean studio wall background, sharp focus, photorealistic"
                 )
             else:
                 positive = (
-                    f"plain light studio backdrop behind clean open armholes, sleeveless {garment_desc}, "
-                    "sharp tailoring, no sleeves, photorealistic"
+                    f"sleeveless {garment_desc} with clean open armholes, smooth white mannequin arms, "
+                    "plain clean studio backdrop behind open armholes, haute couture tailoring, sharp focus, photorealistic"
                 )
             negative = (
                 "sleeves, long sleeves, short sleeves, suit sleeves, jacket sleeves, cap sleeves, cuffs, covered arms, "
-                f"fabric on arms, cloth on shoulders, blurry, artifacts{extra_neg}"
+                f"fabric on arms, cloth on shoulders, cloth on arms, blurry, artifacts{extra_neg}"
             )
             return positive, negative
 
@@ -901,6 +1068,61 @@ class GenerationService:
             )
             return positive, negative
 
+        wants_long = (
+            not wants_sleeveless
+            and not wants_short_sleeves
+            and any(
+                k in lower
+                for k in (
+                    "add sleeve", "long sleeve", "longer sleeve",
+                    "full sleeve", "full-length", "tailored sleeve",
+                    "with sleeve", "with sleeves", "add tailored sleeves"
+                )
+            )
+        )
+        if wants_long:
+            if has_model:
+                positive = (
+                    f"model wearing {garment_desc} with full-length tailored long sleeves covering arms down to buttoned wrists, "
+                    "matching fabric and color, studio fashion photo, photorealistic"
+                )
+            else:
+                positive = (
+                    f"flat lay studio photo of {garment_desc} with full-length tailored long sleeves extending down to cuffs, "
+                    "matching fabric and color, clean studio backdrop, photorealistic"
+                )
+            negative = f"short sleeves, sleeveless, bare arms, cut off sleeves, blurry{extra_neg}"
+            return positive, negative
+
+        is_hem_context = not any(w in lower for w in ("sleeve", "sleeves", "arm", "collar", "lapel", "neckline"))
+        wants_full_length = is_hem_context and any(
+            k in lower for k in ("full length", "floor length", "maxi", "floor-length", "ground length", "to the floor", "extend the hem", "longer skirt", "longer dress")
+        )
+        wants_short_length = is_hem_context and not wants_full_length and any(
+            k in lower for k in ("short", "shorter", "shorten", "mini", "knee length", "above the knee", "crop the skirt", "cropped dress")
+        )
+        if wants_full_length:
+            positive = (
+                f"graceful full-length floor-sweeping maxi skirt on {garment_desc}, smooth matching {color} {fabric} drape and pleats "
+                "extending seamlessly down to clean studio floor, no bare legs, photorealistic"
+            )
+            negative = (
+                "short skirt, mini dress, knee length, bare legs, cut off hem, mismatched color, seam line, blurry, "
+                f"artifacts{extra_neg}"
+            )
+            return positive, negative
+
+        if wants_short_length:
+            positive = (
+                f"chic above-knee short hemline on {garment_desc}, clean tailored skirt edge above the knee, "
+                "plain clean studio backdrop and mannequin stand visible below hemline, matching fabric, photorealistic"
+            )
+            negative = (
+                "floor length, maxi dress, long trailing skirt, floor-sweeping fabric, cut off dress, harsh cutout, "
+                f"seam line, blurry, artifacts{extra_neg}"
+            )
+            return positive, negative
+
         cleaned_detail = re.sub(
             r"^(?:please\s+)?(?:refine|edit|change|update|make)\s+(?:the\s+)?",
             "",
@@ -909,15 +1131,12 @@ class GenerationService:
         ).strip(" .")
         cleaned_detail = re.sub(r"\s*/\s*", " and ", cleaned_detail)
 
-        design_desc = str(structured_brief.get("user_description") or "").strip(" ,.")
         positive = (
-            "Edit the existing fashion photo. Keep the same model, pose, framing, studio background, "
-            "dress silhouette, neckline, sleeve length, seams, and drape. "
-            f"{design_desc or garment_desc}. {garment_desc}. Apply only this requested change: {cleaned_detail}. "
-            "Photorealistic couture image, natural fabric texture, sharp focus."
+            f"{cleaned_detail} on {garment_desc}, seamless matching fabric texture and tailoring, "
+            "clean studio fashion photograph, sharp focus, photorealistic"
         )
         negative = (
-            "different dress, changed silhouette, changed pose, different model, changed background, "
+            "different garment, changed silhouette, changed pose, different model, changed background, "
             f"white patch, blank area, harsh cutout, seam line, blurry, low quality, deformed, artifacts{extra_neg}"
         )
         return positive, negative
@@ -989,52 +1208,82 @@ class GenerationService:
         return final_img, res_seed
 
     @staticmethod
+    def _estimate_studio_background_mask(base_image: Image.Image) -> np.ndarray:
+        """
+        Estimates the connected studio backdrop/floor mask at 512x512 using edge-aware
+        flood fill seeded from image borders (handles shaded walls & studio floor horizons).
+        """
+        from collections import deque
+
+        small = base_image.convert("RGB").resize((256, 256), Image.Resampling.BILINEAR)
+        arr = np.asarray(small, dtype=np.float32)
+        h, w = arr.shape[:2]
+
+        # Collect representative border samples (top wall, sides, bottom outer floor corners)
+        strip_samples = [
+            np.median(arr[0:6, :, :].reshape(-1, 3), axis=0),
+            np.median(arr[:, 0:6, :].reshape(-1, 3), axis=0),
+            np.median(arr[:, -6:, :].reshape(-1, 3), axis=0),
+            np.median(arr[-6:, 0:max(8, w // 5), :].reshape(-1, 3), axis=0),
+            np.median(arr[-6:, -max(8, w // 5):, :].reshape(-1, 3), axis=0),
+        ]
+        # Minimum L2 color distance of each pixel to any border strip median
+        border_dists = np.stack(
+            [np.linalg.norm(arr - ref[None, None, :], axis=-1) for ref in strip_samples],
+            axis=0,
+        )
+        min_border_dist = border_dists.min(axis=0)
+        in_bg_range = min_border_dist < 82.0
+
+        bg_small = np.zeros((h, w), dtype=bool)
+        q: deque[Tuple[int, int]] = deque()
+
+        def _seed(y: int, x: int) -> None:
+            if not bg_small[y, x] and min_border_dist[y, x] < 48.0:
+                bg_small[y, x] = True
+                q.append((y, x))
+
+        for x in range(w):
+            _seed(0, x)
+        for y in range(1, h - 1):
+            _seed(y, 0)
+            _seed(y, w - 1)
+        for x in list(range(0, w // 5)) + list(range((4 * w) // 5, w)):
+            _seed(h - 1, x)
+
+        while q:
+            cy, cx = q.popleft()
+            c_pix = arr[cy, cx]
+            for ny, nx in ((cy - 1, cx), (cy + 1, cx), (cy, cx - 1), (cy, cx + 1)):
+                if 0 <= ny < h and 0 <= nx < w and not bg_small[ny, nx] and in_bg_range[ny, nx]:
+                    # Stop at crisp garment-to-background boundary edges
+                    step = float(np.linalg.norm(arr[ny, nx] - c_pix))
+                    if step <= 18.0:
+                        bg_small[ny, nx] = True
+                        q.append((ny, nx))
+
+        bg_pil = Image.fromarray((bg_small.astype(np.uint8) * 255), mode="L").resize(
+            (512, 512), Image.Resampling.BILINEAR
+        )
+        return np.asarray(bg_pil, dtype=np.uint8) >= 128
+
+    @staticmethod
     def _recolor_garment_preserve_folds(
         base_image: Image.Image,
         target_color: str,
     ) -> Image.Image:
         """
         Shifts the garment's fabric color toward target_color while preserving
-        drape folds, highlights, studio background, skin tones, and head/hair.
+        drape folds, fabric grain, studio background, skin tones, and head/hair.
         """
-        from collections import deque
-
         base = base_image.convert("RGB").resize((512, 512), Image.Resampling.BICUBIC)
         arr = np.asarray(base, dtype=np.float32)
         h, w = arr.shape[:2]
 
-        # 1. Edge flood-fill to isolate the studio background
-        top_b = arr[0:12, :, :].reshape(-1, 3)
-        left_b = arr[:, 0:12, :].reshape(-1, 3)
-        right_b = arr[:, -12:, :].reshape(-1, 3)
-        bg_samples = np.vstack([top_b, left_b, right_b])
-        bg_col = np.median(bg_samples, axis=0)
-        bg_dist = np.linalg.norm(arr - bg_col, axis=-1)
-        bg_cand = bg_dist < 34.0
-        bg_mask = np.zeros((h, w), dtype=bool)
-        q: deque[Tuple[int, int]] = deque()
-        for x in range(w):
-            if bg_cand[0, x]:
-                bg_mask[0, x] = True
-                q.append((0, x))
-            if bg_cand[h - 1, x]:
-                bg_mask[h - 1, x] = True
-                q.append((h - 1, x))
-        for y in range(1, h - 1):
-            if bg_cand[y, 0]:
-                bg_mask[y, 0] = True
-                q.append((y, 0))
-            if bg_cand[y, w - 1]:
-                bg_mask[y, w - 1] = True
-                q.append((y, w - 1))
-        while q:
-            cy, cx = q.popleft()
-            for ny, nx in ((cy - 1, cx), (cy + 1, cx), (cy, cx - 1), (cy, cx + 1)):
-                if 0 <= ny < h and 0 <= nx < w and not bg_mask[ny, nx] and bg_cand[ny, nx]:
-                    bg_mask[ny, nx] = True
-                    q.append((ny, nx))
+        # 1. Edge-aware flood-fill to isolate the studio background & floor
+        bg_mask = GenerationService._estimate_studio_background_mask(base)
 
-        # 2. Detect human skin pixels (arms, neck, face) while protecting warm/brown/cocoa garments from being swallowed as skin
+        # 2. Only protect exposed skin and head/hair when an actual human model is present
         r, g, b = arr[:, :, 0], arr[:, :, 1], arr[:, :, 2]
         skin_cand = (
             (r > 95) & (g > 55) & (b > 40)
@@ -1042,31 +1291,35 @@ class GenerationService:
             & ((r - g) >= 15) & ((r - b) >= 22)
             & ((g - b) <= 50)
         )
-        # Protect face/neck and the exposed side-of-torso arms without masking
-        # warm fabric in the central body of the garment.
-        skin_zone = np.zeros((h, w), dtype=bool)
-        skin_zone[: int(h * 0.18), int(w * 0.42) : int(w * 0.58)] = True
-        skin_zone[int(h * 0.16) : int(h * 0.82), : int(w * 0.38)] = True
-        skin_zone[int(h * 0.16) : int(h * 0.82), int(w * 0.68) :] = True
-        skin_mask = skin_cand & skin_zone
-
-        # Protect head/hair strictly within the central head corridor (never across the full width or shoulders)
+        has_head_skin = float(skin_cand[: int(h * 0.14), int(w * 0.42) : int(w * 0.58)].mean()) > 0.08
+        has_arm_skin = (
+            float(skin_cand[int(h * 0.18) : int(h * 0.72), : int(w * 0.34)].mean())
+            + float(skin_cand[int(h * 0.18) : int(h * 0.72), int(w * 0.68) :].mean())
+        ) > 0.05
+        skin_mask = np.zeros((h, w), dtype=bool)
         hair_protect = np.zeros((h, w), dtype=bool)
-        hair_protect[: int(h * 0.16), int(w * 0.36) : int(w * 0.64)] = True
+        if has_head_skin or has_arm_skin:
+            skin_zone = np.zeros((h, w), dtype=bool)
+            if has_head_skin:
+                skin_zone[: int(h * 0.18), int(w * 0.42) : int(w * 0.58)] = True
+                hair_protect[: int(h * 0.14), int(w * 0.38) : int(w * 0.62)] = True
+            if has_arm_skin:
+                skin_zone[int(h * 0.16) : int(h * 0.82), : int(w * 0.34)] = True
+                skin_zone[int(h * 0.16) : int(h * 0.82), int(w * 0.68) :] = True
+            skin_mask = skin_cand & skin_zone
 
-        # 3. Sample dominant garment color from torso center (excluding bg & skin)
-        torso_region = (~bg_mask) & (~skin_mask) & (~hair_protect)
-        torso_box = torso_region[int(h * 0.25) : int(h * 0.75), int(w * 0.25) : int(w * 0.75)]
-        if int(torso_box.sum()) > 100:
-            torso_pixels = arr[int(h * 0.25) : int(h * 0.75), int(w * 0.25) : int(w * 0.75)][torso_box]
-            garment_ref_rgb = np.median(torso_pixels, axis=0)
-        else:
-            garment_ref_rgb = np.array([30.0, 30.0, 32.0], dtype=np.float32)
+        # The garment is everything on the subject that is neither background, skin, nor head
+        garment_mask = (~bg_mask) & (~skin_mask) & (~hair_protect)
 
-        garment_dist = np.linalg.norm(arr - garment_ref_rgb, axis=-1)
-        garment_mask = (~bg_mask) & (~skin_mask) & (~hair_protect) & (garment_dist < 125.0)
-        if int(garment_mask.sum()) < 400:
-            garment_mask = (~bg_mask) & (~skin_mask) & (~hair_protect)
+        # Sanity check: garment mask coverage (4% to 75% of canvas)
+        garment_coverage = float(np.mean(garment_mask))
+        if garment_coverage < 0.04 or garment_coverage > 0.75:
+            logger.warning(
+                f"Flood-fill garment mask suspicious (coverage={garment_coverage:.1%}); "
+                "falling back to soft garment mask segmentation."
+            )
+            fallback_mask = GenerationService.build_garment_mask(base, source_color=None)
+            garment_mask = (np.asarray(fallback_mask, dtype=np.float32) > 30.0) & (~bg_mask)
 
         # Protect metallic golden trims / borders / embroidery from being recolored when shifting garment body color
         is_gold_trim = (
@@ -1082,9 +1335,8 @@ class GenerationService:
         )
         alpha = (np.asarray(mask_img, dtype=np.float32) / 255.0)[..., None]
 
-        # 4. Preserve fabric fold shading while shifting luminance & hue to target_color
-        key = (target_color or "ivory").lower().strip()
-        primary_rgb, shadow_rgb = FASHION_COLOR_PALETTES.get(key, FASHION_COLOR_PALETTES["ivory"])
+        # 3. Preserve fabric fold shading & local texture detail while shifting hue/luminance to target_color
+        primary_rgb, shadow_rgb = _palette_for(target_color)
         p_rgb = np.array(primary_rgb, dtype=np.float32)
         s_rgb = np.array(shadow_rgb, dtype=np.float32)
 
@@ -1102,7 +1354,10 @@ class GenerationService:
         if target_lum > 160.0:
             rel_shade = np.power(rel_shade, 0.72)
 
-        recolored = s_rgb[None, None, :] + rel_shade * (p_rgb - s_rgb)[None, None, :]
+        # Preserve fine weave / seam micro-contrast on top of the target color ramp
+        smooth_arr = np.asarray(base.filter(ImageFilter.GaussianBlur(radius=2.0)), dtype=np.float32)
+        detail = np.clip(arr - smooth_arr, -24.0, 24.0)
+        recolored = s_rgb[None, None, :] + rel_shade * (p_rgb - s_rgb)[None, None, :] + 0.45 * detail
         out_arr = np.clip(arr * (1.0 - alpha) + recolored * alpha, 0, 255).astype(np.uint8)
         return Image.fromarray(out_arr, mode="RGB")
 
@@ -1157,87 +1412,134 @@ class GenerationService:
 
         mask_img = Image.fromarray((mask.astype(np.uint8) * 255), mode="L")
         if int(mask.sum()) < 400:
-            # Last-resort central silhouette mask for neutral or unrecognized
-            # source colors. It still excludes detected skin and head pixels.
-            neutral_subject = subject & (value < 225) & ~(skin & skin_zone) & ~hair_zone
+            # Foreground mask fallback for neutral or unrecognized source colors:
+            # excludes studio backdrop/floor, detected skin, and head pixels.
+            bg_mask = GenerationService._estimate_studio_background_mask(image)
+            neutral_subject = (~bg_mask) & ~(skin & skin_zone) & ~hair_zone
             mask_img = Image.fromarray((neutral_subject.astype(np.uint8) * 255), mode="L")
 
         return mask_img.filter(ImageFilter.MaxFilter(5)).filter(ImageFilter.GaussianBlur(radius=2.0))
 
+    @staticmethod
+    def _prepare_canny_map(image: Image.Image) -> Image.Image:
+        """Extracts crisp 512x512 garment contour edges for structure-locked Canny ControlNet edits."""
+        rgb = image.convert("RGB").resize((512, 512), Image.Resampling.BICUBIC)
+        try:
+            import cv2  # type: ignore
+
+            arr = np.asarray(rgb, dtype=np.uint8)
+            edges = cv2.Canny(arr, 75, 175)
+            return Image.fromarray(edges, mode="L").convert("RGB")
+        except Exception:
+            gray = np.asarray(rgb.convert("L"), dtype=np.float32)
+            # Smooth slightly to suppress sensor noise while keeping garment folds & seams crisp
+            gx = np.abs(gray[:, 2:] - gray[:, :-2])
+            gy = np.abs(gray[2:, :] - gray[:-2, :])
+            mag = np.zeros_like(gray)
+            mag[1:-1, 1:-1] = np.hypot(gx[1:-1, :], gy[:, 1:-1])
+            thresh = max(18.0, float(np.percentile(mag, 84)))
+            edges = ((mag >= thresh).astype(np.uint8)) * 255
+            return Image.fromarray(edges, mode="L").convert("RGB")
+
     def generate_variations(
         self,
         base_image: Image.Image,
-        strength: float = 0.35,
+        strength: float = 0.60,
         count: int = 4,
         structured_brief: Optional[Dict[str, Any]] = None,
         seed: Optional[int] = None,
         recolor_to: Optional[str] = None,
         prompt_instruction: Optional[str] = None,
+        edit_mode: str = "canny_img2img",
+        controlnet_conditioning_scale: float = 0.75,
+        image_guidance_scale: float = 1.6,
+        instruct_prompt: Optional[str] = None,
     ) -> List[Tuple[Image.Image, int]]:
-        """Generates image-to-image variations preserving global composition."""
-        base_512 = base_image.convert("RGB").resize((512, 512))
+        """Generates image-conditioned edits and variations preserving garment structure and context."""
+        orig_512 = base_image.convert("RGB").resize((512, 512), Image.Resampling.BICUBIC)
+        base_512 = orig_512
         if recolor_to:
-            base_512 = self._recolor_garment_preserve_folds(base_512, recolor_to)
+            base_512 = self._recolor_garment_preserve_folds(orig_512, recolor_to)
         base_seed = seed if seed is not None else random.randint(1000, 999999)
         brief = structured_brief or {}
 
         positive_prompt, negative_prompt = self._build_prompt(brief, base_image=base_512)
         if prompt_instruction:
-            positive_prompt = (
-                "Faithful image-to-image edit of the supplied fashion photo. Preserve the same model, pose, "
-                "framing, background, garment silhouette, neckline, sleeves, seam placement, and drape. "
-                f"Apply only the requested change: {prompt_instruction.strip()}. {positive_prompt}"
-            )
+            edit_phrase = brief.get("refined_edit")
+            if not edit_phrase and brief.get("design_modifications"):
+                edit_phrase = str(brief["design_modifications"][-1])
+            if not edit_phrase:
+                edit_phrase = prompt_instruction.strip()
+            positive_prompt = f"{edit_phrase}, {positive_prompt}" if edit_phrase else positive_prompt
             negative_prompt = (
-                f"{negative_prompt}, different garment, changed silhouette, changed pose, "
-                "different model, changed framing, changed background"
+                f"{negative_prompt}, low quality, blurry, distorted, deformed, artifacts, bad anatomy"
             )
 
+        # High-fashion styling variation cues to ensure distinct complementary takes
+        variation_cues = [
+            "subtle architectural drape variations, fluid couture movement, balanced silhouette",
+            "alternate neckline styling, sculpted waist proportions, refined tailored detailing",
+            "dramatic asymmetric fold accents, elegant drape lines, high-fashion tailoring",
+            "streamlined minimalist contouring, tailored hem proportions, clean modern cut",
+            "delicate pleating variation, structured bodice refinement, editorial studio lighting",
+            "alternate sleeve and cuff cut, nuanced silhouette styling, couture finish",
+        ]
+        if count > 1 and not prompt_instruction:
+            positive_prompts = [
+                f"{variation_cues[i % len(variation_cues)]}, {positive_prompt}"
+                for i in range(count)
+            ]
+        else:
+            positive_prompts = [positive_prompt] * count
+
+        if recolor_to:
+            # Pre-recolored image carries target colorway in fold luminance; gentle Canny-locked
+            # diffusion refines natural weave/sheen without altering cut or mannequin geometry.
+            strength = min(float(strength), 0.38)
+
+        s = max(0.1, min(0.95, float(strength)))
+        steps = min(50, max(20, round(20 / s)))
+
         if self.remote_connected and not settings.USE_MOCK_DIFFUSION:
-            clamped_strength = max(0.1, min(0.9, float(0.28 if recolor_to else strength)))
-            try:
-                data = self._remote_post(
-                    "/infer/variations",
-                    {
-                        "positive_prompt": positive_prompt,
-                        "negative_prompt": negative_prompt,
-                        "base_image_b64": self._pil_to_b64(base_512),
-                        "strength": clamped_strength,
-                        "count": count,
-                        "seed": base_seed,
-                        "steps": 18,
-                        "guidance_scale": 7.5,
-                    },
-                )
-                return [
-                    (self._b64_to_pil(item["image_b64"]), int(item["seed"]))
-                    for item in data["images"]
-                ]
-            except HTTPException as exc:
-                if recolor_to:
-                    logger.warning(
-                        f"Colab /infer/variations unavailable ({exc.detail}); preserving recolored garment silhouette locally."
-                    )
-                else:
-                    logger.warning(
-                        f"Colab /infer/variations failed ({exc.detail}); using the local image-preserving fallback."
-                    )
+            canny_img = self._prepare_canny_map(orig_512)
+            remote_payload: Dict[str, Any] = {
+                "positive_prompt": positive_prompts[0],
+                "positive_prompts": positive_prompts,
+                "negative_prompt": negative_prompt,
+                "base_image_b64": self._pil_to_b64(base_512),
+                "control_image_b64": self._pil_to_b64(canny_img),
+                "strength": s,
+                "count": count,
+                "seed": base_seed,
+                "steps": steps,
+                "guidance_scale": 7.5,
+                "mode": edit_mode,
+                "controlnet_conditioning_scale": max(0.0, min(1.2, float(controlnet_conditioning_scale))),
+                "image_guidance_scale": max(1.0, min(2.5, float(image_guidance_scale))),
+            }
+            if instruct_prompt:
+                remote_payload["instruct_prompt"] = instruct_prompt
+            data = self._remote_post("/infer/variations", remote_payload)
+            return [
+                (self._b64_to_pil(item["image_b64"]), int(item["seed"]))
+                for item in data["images"]
+            ]
 
         if not self.mock_mode:
             pipe = self._load_img2img_pipe()
             if pipe is not None:
                 try:
                     results: List[Tuple[Image.Image, int]] = []
-                    clamped_strength = max(0.1, min(0.9, float(strength)))
                     for i in range(count):
                         cur_seed = base_seed + i * 77
+                        p_prompt = positive_prompts[i] if i < len(positive_prompts) else positive_prompt
                         out = pipe(
-                            prompt=positive_prompt,
+                            prompt=p_prompt,
                             negative_prompt=negative_prompt,
                             image=base_512,
-                            strength=clamped_strength,
+                            strength=s,
                             guidance_scale=7.5,
-                            num_inference_steps=25,
+                            num_inference_steps=steps,
                             generator=self._make_generator(cur_seed),
                         )
                         results.append((out.images[0], cur_seed))
@@ -1245,74 +1547,17 @@ class GenerationService:
                 except Exception as exc:
                     logger.error(f"Img2Img variation pipeline error ({exc}); using procedural variations.")
 
-        # Procedural / Recolor Variations Fallback: preserves exact silhouette and composition
+        if not self.remote_connected and not self.mock_mode:
+            raise HTTPException(
+                status_code=503,
+                detail="Colab GPU is not connected! Please open Google Colab, run the inference cell, and click 'Connect Colab GPU' to connect your live trycloudflare.com tunnel."
+            )
+
+        # Procedural Variations Fallback: only used in explicit mock/testing mode
         results = []
         target_img = base_512.copy()
         if recolor_to:
             target_img = self._recolor_garment_preserve_folds(target_img, recolor_to)
-
-        desc_text = (
-            str(prompt_instruction or "") + " " +
-            str((structured_brief or {}).get("user_description") or "")
-        ).lower()
-
-        gold_color = (225, 185, 45)
-        emb_color = (235, 195, 60)
-
-        # Preserve the source composition while erasing sleeve fabric for sleeveless refinements.
-        wants_sleeveless = any(
-            phrase in desc_text
-            for phrase in ("sleeveless", "no sleeve", "no sleeves", "without sleeve", "without sleeves", "remove sleeves")
-        )
-        if wants_sleeveless:
-            arr_tgt = np.asarray(target_img, dtype=np.float32)
-            bg_samples = np.vstack([
-                arr_tgt[0:18, :, :].reshape(-1, 3),
-                arr_tgt[:, 0:18, :].reshape(-1, 3),
-                arr_tgt[:, -18:, :].reshape(-1, 3),
-            ])
-            bg_color = tuple(int(c) for c in np.median(bg_samples, axis=0))
-            d_ref = ImageDraw.Draw(target_img)
-            d_ref.polygon([(160, 142), (220, 148), (220, 176), (176, 205)], fill=bg_color)
-            d_ref.polygon([(292, 148), (352, 142), (336, 205), (292, 176)], fill=bg_color)
-            d_ref.ellipse([174, 182, 214, 365], fill=(218, 168, 140))
-            d_ref.ellipse([298, 182, 338, 365], fill=(218, 168, 140))
-
-        # 1. Thinner refined borders
-        if "border" in desc_text and any(w in desc_text for w in ("thinner", "delicate", "fine", "slim", "slender", "refined border")):
-            d_ref = ImageDraw.Draw(target_img)
-            d_ref.line([(220, 130), (242, 130), (256, 155), (270, 130), (292, 130)], fill=gold_color, width=2)
-            d_ref.line([(226, 280), (286, 280)], fill=gold_color, width=2)
-            d_ref.line([(180, 215), (200, 228)], fill=gold_color, width=2)
-            d_ref.line([(332, 215), (312, 228)], fill=gold_color, width=2)
-
-        # 2. Subtle embroidery on sleeves
-        if any(w in desc_text for w in ("embroidery", "embroidered", "needlework", "threadwork", "filigree")):
-            d_ref = ImageDraw.Draw(target_img)
-            for px, py in [(198, 170), (190, 190), (182, 210)]:
-                d_ref.ellipse([px - 3, py - 3, px + 3, py + 3], fill=emb_color)
-                d_ref.arc([px - 6, py - 6, px + 6, py + 6], start=30, end=210, fill=emb_color, width=1)
-            for px, py in [(314, 170), (322, 190), (330, 210)]:
-                d_ref.ellipse([px - 3, py - 3, px + 3, py + 3], fill=emb_color)
-                d_ref.arc([px - 6, py - 6, px + 6, py + 6], start=330, end=510, fill=emb_color, width=1)
-
-        # 3. Longer sleeves
-        if "sleeve" in desc_text and any(w in desc_text for w in ("longer", "long", "full", "full-length", "elongated", "length")):
-            d_ref = ImageDraw.Draw(target_img)
-            arr_tgt = np.asarray(target_img)
-            torso_sample = tuple(int(c) for c in arr_tgt[200, 256][:3])
-            d_ref.polygon([(220, 130), (160, 310), (180, 322), (225, 170)], fill=torso_sample)
-            d_ref.polygon([(292, 130), (352, 310), (332, 322), (287, 170)], fill=torso_sample)
-            border_w = 2 if any(w in desc_text for w in ("thinner", "delicate", "fine", "slim")) else 4
-            d_ref.line([(160, 310), (180, 322)], fill=gold_color, width=border_w)
-            d_ref.line([(352, 310), (332, 322)], fill=gold_color, width=border_w)
-            if any(w in desc_text for w in ("embroidery", "embroidered", "needlework", "threadwork")):
-                for px, py in [(175, 250), (168, 285)]:
-                    d_ref.ellipse([px - 3, py - 3, px + 3, py + 3], fill=emb_color)
-                    d_ref.arc([px - 6, py - 6, px + 6, py + 6], start=30, end=210, fill=emb_color, width=1)
-                for px, py in [(337, 250), (344, 285)]:
-                    d_ref.ellipse([px - 3, py - 3, px + 3, py + 3], fill=emb_color)
-                    d_ref.arc([px - 6, py - 6, px + 6, py + 6], start=330, end=510, fill=emb_color, width=1)
 
         for i in range(count):
             cur_seed = base_seed + i * 77
@@ -1324,7 +1569,22 @@ class GenerationService:
             results.append((var_img, cur_seed))
         return results
 
-        return results
+    @staticmethod
+    def _estimate_garment_bbox(base_image: Optional[Image.Image]) -> Optional[Tuple[int, int, int, int]]:
+        """Estimates foreground garment bounding box (x0, y0, x1, y1) on a 512x512 canvas."""
+        if base_image is None:
+            return None
+        try:
+            bg_mask = GenerationService._estimate_studio_background_mask(base_image)
+            fg = ~bg_mask
+            if float(fg.mean()) < 0.03:
+                return None
+            ys, xs = np.where(fg)
+            if len(xs) < 100:
+                return None
+            return int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max())
+        except Exception:
+            return None
 
     @staticmethod
     def _estimate_subject_arm_bounds(base_image: Optional[Image.Image]) -> Tuple[int, int, int]:
@@ -1365,28 +1625,91 @@ class GenerationService:
         draw = ImageDraw.Draw(mask)
         sx, sy = w / 512.0, h / 512.0
         cx, ax0, ax1 = GenerationService._estimate_subject_arm_bounds(base_image)
+        bbox = GenerationService._estimate_garment_bbox(base_image)
 
         if target_region == "sleeves":
             lower_inst = (instruction or "").lower()
+            is_sleeveless = any(k in lower_inst for k in ("sleeveless", "strapless", "no sleeve", "without sleeve", "bare arms", "remove sleeve"))
             is_short = any(k in lower_inst for k in ("short", "cap", "half", "crop", "elbow", "forearm"))
-            top_y = 192 if is_short else 128
-            # Cover outer arm columns + generous background air (leaving torso lapels/chest intact)
-            # so SD Inpaint can erase long sleeves into bare forearms + background wall
-            lx0 = max(44, min(ax0 - 42, cx - 140))
-            lx1 = max(lx0 + 48, cx - 54)
-            rx0 = min(468 - 48, cx + 54)
-            rx1 = min(468, max(ax1 + 42, cx + 140))
+            if bbox is not None:
+                gx0, gy0, gx1, gy1 = bbox
+                garment_h = max(120, gy1 - gy0)
+                garment_w = max(100, gx1 - gx0)
+                torso_half = max(56, min(105, int(garment_w * 0.24)))
+                if is_sleeveless:
+                    top_y = max(12, gy0 - 10)
+                    bot_y = min(496, gy0 + int(garment_h * 0.52))
+                elif is_short:
+                    top_y = max(12, gy0 + int(garment_h * 0.22))
+                    bot_y = min(496, gy0 + int(garment_h * 0.70))
+                else:
+                    top_y = max(12, gy0 + int(garment_h * 0.03))
+                    bot_y = min(496, gy0 + int(garment_h * 0.75))
+                lx0 = max(10, min(gx0 - 24, cx - torso_half - 90))
+                lx1 = max(lx0 + 48, cx - torso_half)
+                rx0 = min(502 - 48, cx + torso_half)
+                rx1 = min(502, max(gx1 + 24, cx + torso_half + 90))
+            else:
+                top_y = 100 if is_sleeveless else (192 if is_short else 128)
+                bot_y = 330 if is_sleeveless else 390
+                lx0 = max(44, min(ax0 - 42, cx - 140))
+                lx1 = max(lx0 + 48, cx - 54)
+                rx0 = min(468 - 48, cx + 54)
+                rx1 = min(468, max(ax1 + 42, cx + 140))
             draw.rounded_rectangle(
-                [lx0 * sx, top_y * sy, lx1 * sx, 390 * sy],
+                [lx0 * sx, top_y * sy, lx1 * sx, bot_y * sy],
                 radius=24 * min(sx, sy),
                 fill=255,
             )
             draw.rounded_rectangle(
-                [rx0 * sx, top_y * sy, rx1 * sx, 390 * sy],
+                [rx0 * sx, top_y * sy, rx1 * sx, bot_y * sy],
                 radius=24 * min(sx, sy),
                 fill=255,
             )
             return mask.filter(ImageFilter.GaussianBlur(radius=8))
+
+        if target_region in ("hem", "hemline", "length"):
+            # Lower garment / skirt mask extending from waistline down to bottom floor,
+            # leaving upper bodice, neckline, shoulders, sleeves, and mannequin untouched.
+            if bbox is not None:
+                gx0, gy0, gx1, gy1 = bbox
+                gh = max(120, gy1 - gy0)
+                top_y = max(12, gy0 + int(gh * 0.36))
+                bot_y = min(508, max(gy1 + 16, int(h * 0.98)))
+                lx0 = max(8, gx0 - 24)
+                rx1 = min(504, gx1 + 24)
+            else:
+                top_y = int(h * 0.40)
+                bot_y = int(h * 0.98)
+                lx0 = int(w * 0.12)
+                rx1 = int(w * 0.88)
+
+            draw.rounded_rectangle(
+                [lx0 * sx, top_y * sy, rx1 * sx, bot_y * sy],
+                radius=16 * min(sx, sy),
+                fill=255,
+            )
+            return mask.filter(ImageFilter.GaussianBlur(radius=10))
+
+        if bbox is not None and target_region in REGION_BBOX_MAP:
+            gx0, gy0, gx1, gy1 = bbox
+            gw = max(80, gx1 - gx0)
+            gh = max(120, gy1 - gy0)
+            rel_map = {
+                "collar": (0.28, 0.00, 0.72, 0.24),
+                "waist": (0.26, 0.34, 0.74, 0.54),
+                "hem": (0.12, 0.76, 0.88, 1.02),
+                "pockets": (0.24, 0.44, 0.76, 0.70),
+                "bodice": (0.26, 0.14, 0.74, 0.50),
+                "full": (0.00, 0.00, 1.00, 1.00),
+            }
+            rx0, ry0, rx1, ry1 = rel_map.get(target_region, rel_map["bodice"])
+            x0 = max(8, gx0 + int(gw * rx0))
+            y0 = max(8, gy0 + int(gh * ry0))
+            x1 = min(504, gx0 + int(gw * rx1))
+            y1 = min(504, gy0 + int(gh * ry1))
+            draw.ellipse([x0 * sx, y0 * sy, x1 * sx, y1 * sy], fill=255)
+            return mask.filter(ImageFilter.GaussianBlur(radius=12))
 
         x0, y0, x1, y1 = REGION_BBOX_MAP.get(target_region, REGION_BBOX_MAP["bodice"])
         dx = cx - 256
@@ -1404,22 +1727,17 @@ class GenerationService:
         current_seed = seed if seed is not None else random.randint(1000, 999999)
         base = base_image.convert("RGB").resize((512, 512), Image.Resampling.BICUBIC)
 
-        # 1. Neural diffusion refinement (Colab GPU or local Diffusers)
-        if (self.remote_connected and not settings.USE_MOCK_DIFFUSION) or (not self.mock_mode and self.diffusers_available):
-            variations = self.generate_variations(
-                base_image=base,
-                strength=0.68,
-                count=1,
-                structured_brief=structured_brief,
-                prompt_instruction=f"{instruction}, seamless natural tailored sleeves matching garment fabric texture and color",
-                seed=current_seed,
-            )
-            if variations:
-                return variations[0]
-
-        # 2. Local Fallback without drawing harsh solid polygons across chest
-        mask = self.build_region_mask("sleeves", size=(512, 512), base_image=base, instruction=instruction)
-        return self._inpaint_procedural(base, mask, instruction, structured_brief, current_seed)
+        variations = self.generate_variations(
+            base_image=base,
+            strength=0.68,
+            count=1,
+            structured_brief=structured_brief,
+            prompt_instruction=f"{instruction}, seamless natural tailored sleeves matching garment fabric texture and color",
+            seed=current_seed,
+        )
+        if variations:
+            return variations[0]
+        return base, current_seed
 
     def _resolve_color_palette(
         self,

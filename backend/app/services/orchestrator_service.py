@@ -147,19 +147,24 @@ class LLMOrchestrator:
         self.openai_key = api_key or settings.OPENAI_API_KEY
         self.gemini_key = settings.GEMINI_API_KEY
         self.anthropic_key = settings.ANTHROPIC_API_KEY
+        self.openrouter_key = settings.OPENROUTER_API_KEY
+        self.openai_base_url = settings.OPENAI_BASE_URL
 
     @property
     def active_provider(self) -> str:
         if self.provider == "heuristic":
             return "heuristic"
-        if self.provider in ("openai", "gemini", "anthropic"):
+        if self.provider in ("openai", "gemini", "anthropic", "openrouter"):
             key_map = {
                 "openai": self.openai_key,
                 "gemini": self.gemini_key,
                 "anthropic": self.anthropic_key,
+                "openrouter": self.openrouter_key,
             }
             return self.provider if key_map[self.provider] else "heuristic"
         # Auto-detect available provider
+        if self.openrouter_key:
+            return "openrouter"
         if self.openai_key:
             return "openai"
         if self.gemini_key:
@@ -175,25 +180,50 @@ class LLMOrchestrator:
             return None
 
         try:
-            with httpx.Client(timeout=12.0) as client:
-                if provider == "openai":
-                    model = settings.LLM_MODEL or "gpt-4o-mini"
+            with httpx.Client(timeout=14.0) as client:
+                if provider in ("openai", "openrouter"):
+                    is_or = provider == "openrouter"
+                    base_url = (
+                        "https://openrouter.ai/api/v1"
+                        if is_or
+                        else (self.openai_base_url or "https://api.openai.com/v1")
+                    )
+                    api_key = self.openrouter_key if is_or else self.openai_key
+                    model = settings.LLM_MODEL or (
+                        "nvidia/llama-3.1-nemotron-70b-instruct"
+                        if is_or
+                        else "gpt-4o-mini"
+                    )
+                    headers = {
+                        "Authorization": f"Bearer {api_key}",
+                    }
+                    if is_or:
+                        headers["HTTP-Referer"] = "https://weave-studio.local"
+                        headers["X-Title"] = "Weave Fashion Studio"
+
+                    payload: Dict[str, Any] = {
+                        "model": model,
+                        "temperature": 0.2,
+                        "messages": [
+                            {"role": "system", "content": system_prompt},
+                            {"role": "user", "content": user_prompt},
+                        ],
+                    }
+                    # Some OpenRouter models support response_format json_object
+                    if not is_or or "nemotron" not in model.lower():
+                        payload["response_format"] = {"type": "json_object"}
+
                     resp = client.post(
-                        "https://api.openai.com/v1/chat/completions",
-                        headers={"Authorization": f"Bearer {self.openai_key}"},
-                        json={
-                            "model": model,
-                            "response_format": {"type": "json_object"},
-                            "temperature": 0.2,
-                            "messages": [
-                                {"role": "system", "content": system_prompt},
-                                {"role": "user", "content": user_prompt},
-                            ],
-                        },
+                        f"{base_url}/chat/completions",
+                        headers=headers,
+                        json=payload,
                     )
                     resp.raise_for_status()
                     content = resp.json()["choices"][0]["message"]["content"]
-                    return json.loads(content)
+                    # Extract JSON if enclosed in markdown code fences
+                    clean_json = re.sub(r"^```(?:json)?\s*", "", content.strip())
+                    clean_json = re.sub(r"\s*```$", "", clean_json)
+                    return json.loads(clean_json)
 
                 if provider == "gemini":
                     model = settings.LLM_MODEL or "gemini-2.0-flash"
@@ -369,11 +399,14 @@ class LLMOrchestrator:
                 norm_cat = self._detect_category(raw_cat.lower()) or (
                     raw_cat.strip().capitalize() if raw_cat.strip().capitalize() in KNOWN_CATEGORIES else None
                 )
+            if norm_cat and not self._detect_category(lower_text):
+                norm_cat = None   # the user's text has no garment noun; ask clarification instead
             if norm_cat:
+                norm_color = self._normalize_color(llm_data.get("color")) if llm_data.get("color") else None
                 structured = {
                     "category": norm_cat,
                     "style": llm_data.get("style") or None,
-                    "color": llm_data.get("color") or None,
+                    "color": norm_color,
                     "fabric": llm_data.get("fabric") or None,
                     "mood": str(llm_data.get("mood") or "studio editorial"),
                     "user_description": text,
@@ -437,6 +470,73 @@ class LLMOrchestrator:
                 return region
         return "bodice"
 
+    def _apply_length_modification(
+        self,
+        text: str,
+        brief_copy: Dict[str, Any],
+        mods: List[str],
+    ) -> Optional[Dict[str, Any]]:
+        """Handles skirt/garment length & hemline edits deterministically via hem inpainting."""
+        is_length_request = any(
+            re.search(r"\b" + re.escape(w) + r"\b", text)
+            for w in (
+                "full length", "floor length", "maxi", "floor-length", "ground length", "to the floor",
+                "short", "shorter", "shorten", "mini", "knee length", "tea length", "midi",
+                "above the knee", "below the knee", "hemline", "crop the skirt", "shorten the hem", "extend the hem"
+            )
+        ) and not any(w in text for w in ("sleeve", "sleeves", "arms", "collar", "neckline", "lapel"))
+        if not is_length_request:
+            return None
+
+        is_lengthen = any(
+            w in text for w in ("full length", "floor length", "maxi", "floor-length", "longer", "extend", "to the floor", "ground length")
+        )
+        updated_desc = str(brief_copy.get("user_description") or "").strip()
+        prior_negs = list(brief_copy.get("negative_constraints") or [])
+
+        if is_lengthen:
+            hem_phrase = "graceful full-length floor-sweeping maxi hemline extending to the floor"
+            brief_copy["style"] = "full-length floor-sweeping"
+            updated_desc = re.sub(
+                r"\b(?:short|mini|knee-length|midi|above-the-knee)\s*(?:dress|skirt|hemline)?\b",
+                "",
+                updated_desc,
+                flags=re.IGNORECASE,
+            )
+            updated_desc = f"{updated_desc}, featuring a {hem_phrase}".strip(" ,.")
+            prior_negs = [e for e in prior_negs if e not in {"floor length", "maxi", "full length", "floor-sweeping"}]
+            brief_copy["negative_constraints"] = list(dict.fromkeys([
+                *prior_negs,
+                "short skirt", "mini skirt", "exposed legs", "above knee", "cropped dress",
+            ]))
+            mods.append("Hemline extended to full-length floor-sweeping maxi")
+        else:
+            hem_phrase = "chic tailored above-knee short hemline"
+            brief_copy["style"] = "tailored short length"
+            updated_desc = re.sub(
+                r"\b(?:full-length|floor-length|maxi|floor-sweeping|train)\s*(?:dress|skirt|hemline)?\b",
+                "",
+                updated_desc,
+                flags=re.IGNORECASE,
+            )
+            updated_desc = f"{updated_desc}, featuring a {hem_phrase}".strip(" ,.")
+            prior_negs = [e for e in prior_negs if e not in {"short skirt", "mini", "above knee"}]
+            brief_copy["negative_constraints"] = list(dict.fromkeys([
+                *prior_negs,
+                "floor length", "maxi", "floor-sweeping", "train", "long trailing skirt",
+            ]))
+            mods.append("Hemline shortened to chic above-knee short length")
+
+        brief_copy["user_description"] = re.sub(r"\s{2,}", " ", updated_desc).strip(" ,.")
+        brief_copy["design_modifications"] = mods
+        brief_copy["refined_prompt"] = self._build_refined_prompt(brief_copy)
+        return {
+            "operation": RoutedOperation.GENERATE.value,
+            "reasoning": f"Targeted hemline refinement ({hem_phrase}). Generating fresh look with requested length.",
+            "target_region": "full",
+            "updated_brief": brief_copy,
+        }
+
     def route_feedback(
         self, feedback_text: str, current_brief: Optional[Dict[str, Any]] = None
     ) -> Dict[str, Any]:
@@ -449,9 +549,12 @@ class LLMOrchestrator:
 
         llm_route = self._call_external_llm_json(
             system_prompt=(
-                "You route fashion design feedback to one operation: 'inpaint' (local detail like collar/sleeves/waist/hem/pockets), "
-                "'variation' (explore similar options/angles), or 'generate' (global silhouette/fabric/color/mood change). "
-                "Return strict JSON with keys: operation, reasoning, target_region (collar|sleeves|waist|hem|pockets|bodice|full), updated_brief."
+                "You route fashion design feedback to one operation while keeping visual continuity: "
+                "'inpaint' (local garment edit: collar, neckline, lapels, sleeves, sleeveless, waist, belt, hem, hemline, full length, short/mini/knee length, pockets, borders, embroidery), "
+                "'variation' (colorway shifts like 'Shift fabric colorway to...', fabric/material swap, style refinements, or exploring options while keeping the current garment image as context), or "
+                "'generate' (ONLY when user explicitly says 'start over'/'brand new' OR requests a different camera angle like 'front view', 'back view', 'side view', 'zoom out'). "
+                "NEVER route color changes, colorway shifts, length changes, sleeve edits, or fabric changes to 'generate'. "
+                "Return strict JSON with keys: operation, reasoning, target_region (collar|sleeves|waist|hem|pockets|bodice|borders|embroidery|color_shift|full), updated_brief."
             ),
             user_prompt=f"Current brief: {json.dumps(brief_copy)}\nDesigner feedback: {feedback_text}",
         )
@@ -460,6 +563,13 @@ class LLMOrchestrator:
             merged_brief = dict(brief_copy)
             if isinstance(updated, dict):
                 merged_brief.update({k: v for k, v in updated.items() if v})
+            if merged_brief.get("color"):
+                merged_brief["color"] = self._normalize_color(str(merged_brief["color"])) or merged_brief["color"]
+
+            llm_mods: List[str] = list(merged_brief.get("design_modifications") or [])
+            length_res = self._apply_length_modification(text, merged_brief, llm_mods)
+            if length_res is not None:
+                return length_res
 
             requested_color = next(
                 (
@@ -469,42 +579,58 @@ class LLMOrchestrator:
                 ),
                 None,
             )
-            non_color_edit = re.search(
-                r"\b(?:sleeves?|collar|neckline|waist|hem|pockets?|belt|fabric|material|"
-                r"silhouette|style|pattern|print|embroidery|fit|length|shape)\b",
+            # Ignore "fabric colorway" / "fabric color" phrasing so UI swatch actions stay color shifts
+            material_check_text = re.sub(
+                r"\b(?:main\s+)?fabric\s+(?:colorway|colourway|color|colour|shade|hue|tone)\b",
+                "colorway",
                 text,
             )
+            non_color_edit = re.search(
+                r"\b(?:sleeves?|sleeveless|collar|neckline|waist|hem|hemline|pockets?|belt|"
+                r"material|silhouette|style|pattern|print|embroidery|fit|length|short|shorter|shorten|maxi|mini|shape)\b",
+                material_check_text,
+            ) or any(re.search(r"\b" + re.escape(fab) + r"\b", material_check_text) for fab in KNOWN_FABRICS)
             if requested_color and not non_color_edit and re.search(
-                r"\b(?:color|colour|colorway|shade|hue|tone|make|change|turn|switch|to)\b",
+                r"\b(?:color|colour|colorway|colourway|shade|hue|tone|make|change|turn|switch|shift|to)\b",
                 text,
             ):
                 old_color = str(brief_copy.get("color") or "").strip()
                 description = str(merged_brief.get("user_description") or "")
-                if old_color and old_color.lower() != requested_color:
+                if old_color and old_color.lower() != requested_color.lower():
                     description = re.sub(
                         r"\b" + re.escape(old_color) + r"\b",
                         requested_color,
                         description,
                         flags=re.IGNORECASE,
                     )
+                for c_name in KNOWN_COLORS:
+                    if c_name.lower() != requested_color.lower() and re.search(r"\b" + re.escape(c_name) + r"\b", description, flags=re.IGNORECASE):
+                        description = re.sub(r"\b" + re.escape(c_name) + r"\b", requested_color, description, flags=re.IGNORECASE)
                 merged_brief["color"] = requested_color
                 merged_brief.pop("concept_colors", None)
                 merged_brief.pop("color_mode", None)
                 if description:
-                    merged_brief["user_description"] = description
+                    merged_brief["user_description"] = re.sub(r"\s{2,}", " ", description).strip(" ,.")
+                llm_mods.append(f"Garment color changed to {requested_color}")
+                merged_brief["design_modifications"] = llm_mods
                 merged_brief["refined_prompt"] = self._build_refined_prompt(merged_brief)
                 return {
-                    "operation": RoutedOperation.VARIATION.value,
-                    "reasoning": f"Model-guided colorway edit to {requested_color}; preserving the selected design and image composition.",
-                    "target_region": "color_shift",
+                    "operation": RoutedOperation.GENERATE.value,
+                    "reasoning": f"Colorway edit to {requested_color}; generating fresh look with requested colorway.",
+                    "target_region": "full",
                     "updated_brief": merged_brief,
                 }
 
+            routed_op = str(llm_route["operation"])
+            target_reg = str(llm_route.get("target_region") or "full")
+
+            llm_mods.append(feedback_text.strip())
+            merged_brief["design_modifications"] = llm_mods
             merged_brief["refined_prompt"] = self._build_refined_prompt(merged_brief)
             return {
-                "operation": llm_route["operation"],
+                "operation": routed_op,
                 "reasoning": str(llm_route.get("reasoning") or "LLM routed design feedback."),
-                "target_region": str(llm_route.get("target_region") or "bodice"),
+                "target_region": target_reg,
                 "updated_brief": merged_brief,
             }
 
@@ -543,7 +669,8 @@ class LLMOrchestrator:
             if "sleeveless" not in updated_desc.lower():
                 updated_desc = f"sleeveless {updated_desc}".strip()
             prior_excl = list(brief_copy.get("negative_constraints") or [])
-            for sl in ("sleeve", "sleeves"):
+            prior_excl = [e for e in prior_excl if e not in {"sleeveless", "bare arms", "bare forearms", "open armholes"}]
+            for sl in ("sleeve", "sleeves", "long sleeves", "short sleeves", "fabric on arms"):
                 if sl not in prior_excl:
                     prior_excl.append(sl)
             brief_copy["negative_constraints"] = prior_excl
@@ -647,10 +774,37 @@ class LLMOrchestrator:
             )
         )
 
+        length_res = self._apply_length_modification(text, brief_copy, mods)
+        if length_res is not None:
+            return length_res
+
+        is_zoom_out = not re.search(r"\b(?:sleeve|sleeves)\b", text) and any(
+            re.search(r"\b" + re.escape(w) + r"\b", text)
+            for w in (
+                "whole shirt", "entire shirt", "whole garment", "entire garment",
+                "whole dress", "entire dress", "whole outfit", "entire outfit",
+                "full shirt", "full garment", "full outfit", "full shot", "wide shot",
+                "zoom out", "zoomed out", "unzoom", "show all", "show full", "show entire",
+                "full view", "wide angle view", "see the whole", "give the whole", "give whole"
+            )
+        )
+
+        if is_zoom_out:
+            cur_desc = str(brief_copy.get("user_description") or "").strip()
+            cur_desc = f"wide shot complete {brief_copy.get('category', 'garment')}, {cur_desc}, full garment visible top to bottom hem including both sleeves, centered in frame"
+            brief_copy["user_description"] = cur_desc
+            brief_copy["refined_prompt"] = self._build_refined_prompt(brief_copy)
+            return {
+                "operation": RoutedOperation.GENERATE.value,
+                "reasoning": "Camera framing adjustment to wide full-garment view. Re-rendering complete garment from collar to hemline.",
+                "target_region": "full",
+                "updated_brief": brief_copy,
+            }
+
         if is_front_view or is_back_view or is_side_view:
             angle_name = "front view" if is_front_view else ("back view" if is_back_view else "side view")
-            angle_phrase = "symmetrical front view, facing camera, frontal studio portrait" if is_front_view else (
-                "rear view from behind, back view studio portrait" if is_back_view else "side profile view studio portrait"
+            angle_phrase = "symmetrical front view, frontal presentation" if is_front_view else (
+                "rear view from behind, back view presentation" if is_back_view else "side profile view presentation"
             )
             brief_copy["view_angle"] = angle_phrase
             cur_desc = str(brief_copy.get("user_description") or "").strip()
@@ -659,12 +813,21 @@ class LLMOrchestrator:
             neck_detail = ""
             if is_front_view:
                 cur_desc = re.sub(r",?\s*(?:and\s+)?(?:an\s+)?(?:open\s*back|backless|low\s*back)\b[^,.]*", "", cur_desc, flags=re.IGNORECASE).strip(" ,.")
+                brief_copy["negative_constraints"] = list(dict.fromkeys([
+                    *(brief_copy.get("negative_constraints") or []),
+                    "back view", "rear view", "from behind", "back pockets", "open back", "turned away"
+                ]))
                 if is_neckline_request:
                     neck_match = re.search(r"\b((?:deep|plunging|sweetheart|v-neck|scoop|halter|cowl|boat|square)\s*(?:neckline|neck|collar)?)\b", text)
                     neck_detail = neck_match.group(1).strip() if neck_match else "deep neckline"
                     if "neck" not in neck_detail and "collar" not in neck_detail:
                         neck_detail += " neckline"
                     cur_desc = f"{cur_desc}, with a {neck_detail}".strip(" ,.")
+            elif is_back_view:
+                brief_copy["negative_constraints"] = list(dict.fromkeys([
+                    *(brief_copy.get("negative_constraints") or []),
+                    "front view", "facing camera", "frontal"
+                ]))
 
             brief_copy["user_description"] = f"{cur_desc}, {angle_phrase}".strip(" ,.")
             brief_copy["refined_prompt"] = self._build_refined_prompt(brief_copy)
@@ -757,31 +920,81 @@ class LLMOrchestrator:
             brief_copy["color"] = new_color_applied
             brief_copy.pop("concept_colors", None)
             brief_copy.pop("color_mode", None)
+
+            # Determine whether user wants sleeveless or added/altered sleeves
+            if "sleeveless" in text:
+                brief_copy["style"] = "sleeveless"
+                updated_desc = re.sub(r"\b(?:long|short|full)\s+sleeves?\b", "", updated_desc, flags=re.IGNORECASE)
+                updated_desc = f"{updated_desc}, sleeveless design with clean armholes".strip(" ,.")
+                mods.append("Converted to sleeveless")
+            else:
+                sleeve_type = "full-length sleeves" if any(w in text for w in ("long", "full", "elongated")) else "tailored sleeves"
+                brief_copy["style"] = sleeve_type
+                updated_desc = re.sub(r"\b(?:sleeveless|strapless)\b", "", updated_desc, flags=re.IGNORECASE)
+                updated_desc = f"{updated_desc}, featuring {new_color_applied} {sleeve_type}".strip(" ,.")
+                mods.append(f"Added {new_color_applied} {sleeve_type}")
+
             mods.append(f"Garment color changed to {new_color_applied}")
             brief_copy["user_description"] = re.sub(r"\s{2,}", " ", updated_desc).strip(" ,.")
             brief_copy["design_modifications"] = mods
             brief_copy["refined_prompt"] = self._build_refined_prompt(brief_copy)
             return {
-                "operation": RoutedOperation.VARIATION.value,
-                "reasoning": f"Combined color and sleeve refinement to {new_color_applied}. Regenerating the selected image while preserving its composition.",
+                "operation": RoutedOperation.GENERATE.value,
+                "reasoning": f"Combined color and sleeve refinement ({new_color_applied} {brief_copy.get('style', 'sleeves')}). Generating fresh look.",
                 "target_region": "full",
                 "updated_brief": brief_copy,
             }
 
-        # Targeted sleeve modification (e.g. "make the sleeves longer", "full sleeves")
-        is_sleeve_request = bool(re.search(r"\b(?:sleeve|sleeves)\b", text))
-        if is_sleeve_request and any(w in text for w in ("longer", "long", "full", "full-length", "extend", "elongated", "length")):
-            updated_desc = re.sub(r"\b(?:sleeveless|short\s+sleeves?|cap\s+sleeves?)\b", "", updated_desc, flags=re.IGNORECASE)
-            updated_desc = f"{updated_desc}, with elongated full-length sleeves".strip(" ,.")
-            mods.append("Sleeves extended to full length")
-            brief_copy["style"] = "full sleeves"
+        # Targeted sleeve modification (e.g. "add sleeves", "make the sleeves longer", "full sleeves", "sleeveless")
+        is_sleeve_request = bool(re.search(r"\b(?:sleeve|sleeves|sleeveless|sleevesless)\b", text))
+        if is_sleeve_request:
+            # Strip prior conflicting sleeve descriptors from user description
+            updated_desc = re.sub(
+                r"\b(?:short|long|full|cap|half|three-quarter)[-\s]*sleeve(?:d|s)?\b|\b(?:sleeveless|strapless)\b",
+                "",
+                updated_desc,
+                flags=re.IGNORECASE,
+            )
+            prior_negs = list(brief_copy.get("negative_constraints") or [])
+
+            if any(w in text for w in ("sleeveless", "sleevesless", "no sleeve", "no sleeves", "without sleeve", "without sleeves", "strapless")):
+                sleeve_phrase = "clean sleeveless cut with open armholes"
+                sleeve_style = "sleeveless"
+                prior_negs = [e for e in prior_negs if e not in {"sleeveless", "bare arms", "bare forearms", "open armholes"}]
+                brief_copy["negative_constraints"] = list(dict.fromkeys([
+                    *prior_negs,
+                    "sleeves", "long sleeves", "short sleeves", "suit sleeves", "jacket sleeves", "cuffs", "fabric on arms", "covered arms"
+                ]))
+            elif any(w in text for w in ("longer", "long", "full", "full-length", "extend", "elongated", "add sleeves", "add sleeve")):
+                sleeve_phrase = "full-length long tailored sleeves with cuffs"
+                sleeve_style = "full-length long sleeves"
+                prior_negs = [e for e in prior_negs if e not in {"long sleeves", "full sleeves"}]
+                brief_copy["negative_constraints"] = list(dict.fromkeys([
+                    *prior_negs,
+                    "short sleeves", "short sleeve", "sleeveless", "cap sleeves", "cut off sleeves"
+                ]))
+            elif any(w in text for w in ("short", "cap", "cropped", "half")):
+                sleeve_phrase = "short tailored cap sleeves"
+                sleeve_style = "short cap sleeves"
+                prior_negs = [e for e in prior_negs if e not in {"short sleeves", "short sleeve"}]
+                brief_copy["negative_constraints"] = list(dict.fromkeys([
+                    *prior_negs,
+                    "long sleeves", "full sleeves", "full-length sleeves", "sleeveless"
+                ]))
+            else:
+                sleeve_phrase = "tailored sleeves"
+                sleeve_style = "tailored sleeves"
+
+            updated_desc = f"{updated_desc}, featuring {sleeve_phrase}".strip(" ,.")
+            mods.append(f"Sleeves updated to {sleeve_phrase}")
+            brief_copy["style"] = sleeve_style
             brief_copy["user_description"] = re.sub(r"\s{2,}", " ", updated_desc).strip(" ,.")
             brief_copy["design_modifications"] = mods
             brief_copy["refined_prompt"] = self._build_refined_prompt(brief_copy)
             return {
-                "operation": RoutedOperation.INPAINT.value,
-                "reasoning": "Targeted sleeve elongation. Preserving approved garment silhouette and bodice.",
-                "target_region": "sleeves",
+                "operation": RoutedOperation.GENERATE.value,
+                "reasoning": f"Targeted sleeve refinement ({sleeve_phrase}). Generating fresh look with requested sleeves.",
+                "target_region": "full",
                 "updated_brief": brief_copy,
             }
 
@@ -795,14 +1008,13 @@ class LLMOrchestrator:
             brief_copy["design_modifications"] = mods
             brief_copy["refined_prompt"] = self._build_refined_prompt(brief_copy)
             return {
-                "operation": RoutedOperation.INPAINT.value,
-                "reasoning": f"Targeted neckline refinement to {neck_name}. Preserving garment structure.",
-                "target_region": "collar",
+                "operation": RoutedOperation.GENERATE.value,
+                "reasoning": f"Targeted neckline refinement to {neck_name}. Generating fresh look.",
+                "target_region": "full",
                 "updated_brief": brief_copy,
             }
 
         # Pure color / colorway shift (no silhouette, sleeve, fabric-material, or local-part change):
-        # keep the exact garment silhouette and shift its colorway via variations/recolor
         has_structural_change = (
             "sleeveless" in positive_fb_text
             or bool(fb_exclusions)
@@ -815,28 +1027,44 @@ class LLMOrchestrator:
         )
         if not has_structural_change and new_color_applied and not matched_local:
             brief_copy["color"] = new_color_applied
+            old_color = str(current_brief.get("color") if current_brief else "").strip()
+            description = str(brief_copy.get("user_description") or "")
+            if old_color and old_color.lower() != new_color_applied.lower():
+                description = re.sub(
+                    r"\b" + re.escape(old_color) + r"\b",
+                    new_color_applied,
+                    description,
+                    flags=re.IGNORECASE,
+                )
+            for c_name in KNOWN_COLORS:
+                if c_name.lower() != new_color_applied.lower() and re.search(r"\b" + re.escape(c_name) + r"\b", description, flags=re.IGNORECASE):
+                    description = re.sub(r"\b" + re.escape(c_name) + r"\b", new_color_applied, description, flags=re.IGNORECASE)
+            if description:
+                brief_copy["user_description"] = description
             mods.append(f"Garment color changed to {new_color_applied}")
             brief_copy["design_modifications"] = mods
             brief_copy["refined_prompt"] = self._build_refined_prompt(brief_copy)
             return {
-                "operation": RoutedOperation.VARIATION.value,
-                "reasoning": f"Model-guided colorway edit to {new_color_applied}. Preserving the selected design and composition.",
-                "target_region": "color_shift",
+                "operation": RoutedOperation.GENERATE.value,
+                "reasoning": f"Colorway edit to {new_color_applied}. Generating fresh look.",
+                "target_region": "full",
                 "updated_brief": brief_copy,
             }
 
-        # Global structural / palette / material / explicit color change takes precedence over local masks
+        # Broad structural / fabric / style edits
         if (
             (matched_global and (not matched_local or any(g in structural_globals for g in matched_global)))
             or (not matched_local and (new_color_applied or new_fabric_applied or new_style_applied))
         ):
-            brief_copy["refined_prompt"] = self._build_refined_prompt(brief_copy)
             changed = ", ".join(matched_global) or ", ".join(
                 x for x in (new_color_applied, new_fabric_applied, new_style_applied) if x
             )
+            mods.append(clean_fb)
+            brief_copy["design_modifications"] = mods
+            brief_copy["refined_prompt"] = self._build_refined_prompt(brief_copy)
             return {
                 "operation": RoutedOperation.GENERATE.value,
-                "reasoning": f"Broad structural change to garment ({changed}). Routing to full regeneration.",
+                "reasoning": f"Broad garment refinement ({changed}). Generating fresh look.",
                 "target_region": "full",
                 "updated_brief": brief_copy,
             }
@@ -845,19 +1073,19 @@ class LLMOrchestrator:
             region = self._detect_target_region(text)
             brief_copy["refined_prompt"] = self._build_refined_prompt(brief_copy)
             return {
-                "operation": RoutedOperation.INPAINT.value,
-                "reasoning": f"Targeted adjustment to garment sub-element ({', '.join(matched_local)}). Routing to local inpainting.",
-                "target_region": region,
+                "operation": RoutedOperation.GENERATE.value,
+                "reasoning": f"Targeted adjustment to garment sub-element ({', '.join(matched_local)}). Generating fresh look.",
+                "target_region": "full",
                 "updated_brief": brief_copy,
             }
 
-        # Default localized refinement preserving silhouette via variation
+        # Default localized refinement
         mods.append(clean_fb)
         brief_copy["design_modifications"] = mods
         brief_copy["refined_prompt"] = self._build_refined_prompt(brief_copy)
         return {
-            "operation": RoutedOperation.VARIATION.value,
-            "reasoning": "Instruction interpreted as localized refinement. Preserving approved silhouette.",
+            "operation": RoutedOperation.GENERATE.value,
+            "reasoning": "Instruction interpreted as design refinement. Generating fresh look.",
             "target_region": "detail",
             "updated_brief": brief_copy,
         }

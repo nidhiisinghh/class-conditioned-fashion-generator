@@ -35,6 +35,7 @@ class User(Base):
     uploads = relationship("Upload", back_populates="user", cascade="all, delete-orphan")
     generations = relationship("Generation", back_populates="user", cascade="all, delete-orphan")
     boards = relationship("Board", back_populates="owner", cascade="all, delete-orphan")
+    saved_looks = relationship("SavedLook", back_populates="user", cascade="all, delete-orphan")
 
 
 class RefreshToken(Base):
@@ -148,3 +149,33 @@ class BoardItem(Base):
 
     board = relationship("Board", back_populates="items")
     concept_image = relationship("ConceptImage", back_populates="board_items")
+
+
+class SavedLook(Base):
+    __tablename__ = "saved_looks"
+
+    id = Column(String(36), primary_key=True, default=gen_uuid)
+    user_id = Column(String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    concept_image_id = Column(String(36), ForeignKey("concept_images.id", ondelete="CASCADE"), nullable=False, index=True)
+    notes = Column(Text, nullable=True)
+    created_at = Column(DateTime(timezone=True), default=utc_now, index=True)
+
+    user = relationship("User", back_populates="saved_looks")
+    concept_image = relationship("ConceptImage", backref=backref("saved_entries", cascade="all, delete-orphan"))
+
+
+class SavedPromptChain(Base):
+    """
+    Stores an entire creative prompt chain (from root brief through all iterative regenerations).
+    """
+    __tablename__ = "saved_prompt_chains"
+
+    id = Column(String(36), primary_key=True, default=gen_uuid)
+    user_id = Column(String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    root_generation_id = Column(String(36), ForeignKey("generations.id", ondelete="CASCADE"), nullable=False, index=True)
+    notes = Column(Text, nullable=True)
+    created_at = Column(DateTime(timezone=True), default=utc_now, index=True)
+
+    user = relationship("User")
+    root_generation = relationship("Generation")
+

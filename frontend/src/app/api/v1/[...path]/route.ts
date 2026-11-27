@@ -62,6 +62,14 @@ async function proxyRequest(
     }
 
     const resBuffer = await upstream.arrayBuffer();
+    if (upstream.status >= 400) {
+      try {
+        const errText = new TextDecoder().decode(resBuffer);
+        console.error(`[API Proxy ${upstream.status}] ${req.method} ${targetUrl}:`, errText);
+      } catch {
+        console.error(`[API Proxy ${upstream.status}] ${req.method} ${targetUrl}`);
+      }
+    }
     return new NextResponse(resBuffer, {
       status: upstream.status,
       headers: resHeaders,

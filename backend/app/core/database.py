@@ -52,7 +52,7 @@ def build_engine(database_url: str | None = None):
 
 
 engine = build_engine()
-SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+SessionLocal = sessionmaker(autocommit=False, autoflush=False, expire_on_commit=False, bind=engine)
 Base = declarative_base()
 
 
@@ -68,7 +68,7 @@ def get_db():
 def init_db():
     """Initializes all database tables defined in SQLAlchemy models."""
     from backend.app.models.models import (  # noqa: F401
-        User, RefreshToken, Upload, Generation, ConceptImage, ImageScore, EditEvent, Board, BoardItem
+        User, RefreshToken, Upload, Generation, ConceptImage, ImageScore, EditEvent, Board, BoardItem, SavedLook
     )
     Base.metadata.create_all(bind=engine)
     logger.info("All Weave database tables verified/created successfully.")

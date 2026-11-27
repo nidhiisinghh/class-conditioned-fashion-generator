@@ -19,16 +19,16 @@ export const VariationsModal: React.FC<VariationsModalProps> = ({
   onGenerateVariations,
   isSubmitting,
 }) => {
-  const [strength, setStrength] = useState(0.35);
+  const [strength, setStrength] = useState(0.60);
   const [count, setCount] = useState(4);
 
   if (!concept) return null;
 
   const strengthLabel =
-    strength <= 0.25
-      ? "Very Close Match"
-      : strength <= 0.55
-        ? "Balanced Refresh"
+    strength <= 0.35
+      ? "Subtle Tweak"
+      : strength <= 0.68
+        ? "Balanced Variation"
         : "Bold Reimagining";
 
   return (

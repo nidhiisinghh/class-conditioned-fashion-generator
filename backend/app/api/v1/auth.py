@@ -4,6 +4,7 @@ Implements JWT access tokens and rotating HTTP-only refresh tokens (PRD Document
 """
 
 from fastapi import APIRouter, Depends, HTTPException, status, Response, Request
+from fastapi.responses import JSONResponse
 from sqlalchemy.orm import Session
 
 from typing import Optional
@@ -35,6 +36,22 @@ def _set_refresh_cookie(response: Response, raw_refresh: str) -> None:
         samesite="lax",
         path="/",
     )
+
+
+def _clear_refresh_cookie(response: Response) -> None:
+    response.delete_cookie(
+        key=REFRESH_COOKIE_NAME,
+        httponly=True,
+        secure=settings.COOKIE_SECURE,
+        samesite="lax",
+        path="/",
+    )
+
+
+def _unauthorized_clearing_cookie(detail: str) -> JSONResponse:
+    res = JSONResponse(status_code=status.HTTP_401_UNAUTHORIZED, content={"detail": detail})
+    _clear_refresh_cookie(res)
+    return res
 
 
 def _issue_session_tokens(user: User, response: Response, user_repo: UserRepository) -> TokenResponse:
@@ -105,28 +122,19 @@ def refresh_token(
         or request.headers.get("x-refresh-token")
     )
     if not raw_token:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Refresh token missing. Please log in again."
-        )
+        return _unauthorized_clearing_cookie("Refresh token missing. Please log in again.")
 
     user_repo = UserRepository(db)
     token_hash = hash_token(raw_token)
     db_token = user_repo.get_active_refresh_token(token_hash)
 
     if not db_token:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid, expired, or revoked refresh token."
-        )
+        return _unauthorized_clearing_cookie("Invalid, expired, or revoked refresh token.")
 
     user = user_repo.get_by_id(db_token.user_id)
     if not user or not user.is_active:
         user_repo.revoke_refresh_token(token_hash)
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="User account inactive or deleted."
-        )
+        return _unauthorized_clearing_cookie("User account inactive or deleted.")
 
     # Rotate refresh token: revoke the consumed token and mint a replacement
     user_repo.revoke_refresh_token(token_hash)
@@ -151,13 +159,7 @@ def logout(
         token_hash = hash_token(raw_token)
         user_repo.revoke_refresh_token(token_hash)
 
-    response.delete_cookie(
-        key=REFRESH_COOKIE_NAME,
-        httponly=True,
-        secure=settings.COOKIE_SECURE,
-        samesite="lax",
-        path="/",
-    )
+    _clear_refresh_cookie(response)
     return {"message": "Logged out successfully"}
 
 

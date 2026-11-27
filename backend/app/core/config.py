@@ -54,11 +54,13 @@ class Settings(BaseSettings):
     IP_ADAPTER_REPO: str = "h94/IP-Adapter"
 
     # External LLM API (Optional; built-in heuristic orchestrator used when unset)
-    LLM_PROVIDER: str = "auto"  # auto | openai | gemini | anthropic | heuristic
+    LLM_PROVIDER: str = "auto"  # auto | openai | gemini | anthropic | openrouter | heuristic
     LLM_MODEL: str = ""
     OPENAI_API_KEY: str = ""
     ANTHROPIC_API_KEY: str = ""
     GEMINI_API_KEY: str = ""
+    OPENROUTER_API_KEY: str = ""
+    OPENAI_BASE_URL: str = ""
 
     model_config = SettingsConfigDict(
         env_file=".env",

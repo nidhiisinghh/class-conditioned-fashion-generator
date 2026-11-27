@@ -22,11 +22,12 @@ export const DashboardAuthGuard: React.FC<{ children: React.ReactNode }> = ({
 
   useEffect(() => {
     if (isInitialized && !isAuthenticated && !isLoading) {
-      const targetUrl =
-        pathname && pathname !== "/dashboard"
-          ? `/login?redirect=${encodeURIComponent(pathname)}`
-          : "/login";
-      router.replace(targetUrl);
+      const params = new URLSearchParams();
+      params.set("reauth", "1");
+      if (pathname && pathname !== "/dashboard") {
+        params.set("redirect", pathname);
+      }
+      router.replace(`/login?${params.toString()}`);
     }
   }, [isInitialized, isAuthenticated, isLoading, pathname, router]);
 
@@ -59,7 +60,13 @@ export const DashboardAuthGuard: React.FC<{ children: React.ReactNode }> = ({
   }
 
   if (!isAuthenticated) {
-    return null;
+    return (
+      <div className="min-h-screen w-full bg-luxury-ivory text-luxury-espresso flex flex-col items-center justify-center p-6 select-none">
+        <p className="text-xs uppercase tracking-[0.22em] text-luxury-cocoa font-mono">
+          Redirecting to Sign In...
+        </p>
+      </div>
+    );
   }
 
   return <>{children}</>;

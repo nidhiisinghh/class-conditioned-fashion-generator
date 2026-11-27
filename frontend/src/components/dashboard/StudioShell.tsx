@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useState, useMemo, useEffect } from "react";
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import { AnimatePresence, motion } from "framer-motion";
@@ -8,11 +8,14 @@ import {
   Bookmark,
   Check,
   CheckCircle2,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
+  CornerDownRight,
   Cpu,
   FileText,
   History,
+  Layers,
   LogOut,
   Menu,
   Palette,
@@ -21,6 +24,7 @@ import {
   Scissors,
   Search,
   Sparkles,
+  Star,
   Trash2,
   Wand2,
   WifiOff,
@@ -32,6 +36,17 @@ import { GenerationResponse, HealthStatus } from "@/types";
 import { STUDIO_VIBES } from "@/lib/authConfig";
 import { useAuthStore } from "@/stores/authStore";
 import { cn } from "@/lib/utils";
+
+export interface PromptGroup {
+  rootId: string;
+  rootGen: GenerationResponse;
+  rootPrompt: string;
+  category: string;
+  fabric?: string | null;
+  color?: string | null;
+  latestCreatedAt: number;
+  iterations: GenerationResponse[];
+}
 
 export interface StudioShellProps {
   children: React.ReactNode;
@@ -53,6 +68,10 @@ export interface StudioShellProps {
   onRoomChange?: (room: "stage" | "tailor" | "passport") => void;
   isArchiveCollapsed?: boolean;
   onToggleArchiveCollapse?: () => void;
+  savedChainRootIds?: Set<string>;
+  onToggleSaveChain?: (rootGenerationId: string) => void;
+  savedConceptIds?: Set<string>;
+  onToggleSaveConcept?: (conceptImageId: string, generationId: string) => void;
 }
 
 export const StudioShell: React.FC<StudioShellProps> = ({
@@ -74,6 +93,10 @@ export const StudioShell: React.FC<StudioShellProps> = ({
   onRoomChange,
   isArchiveCollapsed = false,
   onToggleArchiveCollapse,
+  savedChainRootIds,
+  onToggleSaveChain,
+  savedConceptIds,
+  onToggleSaveConcept,
 }) => {
   const pathname = usePathname();
   const router = useRouter();
@@ -94,32 +117,169 @@ export const StudioShell: React.FC<StudioShellProps> = ({
   const [historyQuery, setHistoryQuery] = useState("");
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
-  const filteredGenerations = generations.filter((gen) => {
+  // Map all generations by id for fast lineage traversal
+  const genMap = useMemo(() => {
+    const map = new Map<string, GenerationResponse>();
+    generations.forEach((g) => map.set(g.generation_id, g));
+    return map;
+  }, [generations]);
+
+  // Find root ancestor for any generation
+  const findRoot = useMemo(() => {
+    return (gen: GenerationResponse): GenerationResponse => {
+      let curr = gen;
+      const visited = new Set<string>([curr.generation_id]);
+      while (curr.parent_generation_id && genMap.has(curr.parent_generation_id)) {
+        if (visited.has(curr.parent_generation_id)) break;
+        visited.add(curr.parent_generation_id);
+        curr = genMap.get(curr.parent_generation_id)!;
+      }
+      return curr;
+    };
+  }, [genMap]);
+
+  // Group generations under their root prompt briefs
+  const promptGroups = useMemo(() => {
+    if (generations.length === 0) return [];
+
+    const groupMap = new Map<string, PromptGroup>();
+
+    generations.forEach((gen) => {
+      const root = findRoot(gen);
+      const rootId = root.generation_id;
+
+      if (!groupMap.has(rootId)) {
+        const rootPrompt =
+          root.raw_brief_text ||
+          root.structured_brief?.user_description ||
+          "Outfit Brief";
+        groupMap.set(rootId, {
+          rootId,
+          rootGen: root,
+          rootPrompt,
+          category: root.structured_brief?.category || "Design",
+          fabric: root.structured_brief?.fabric || null,
+          color: root.structured_brief?.color || null,
+          latestCreatedAt: 0,
+          iterations: [],
+        });
+      }
+
+      const group = groupMap.get(rootId)!;
+      if (!group.iterations.some((it) => it.generation_id === gen.generation_id)) {
+        group.iterations.push(gen);
+      }
+    });
+
+    const groups = Array.from(groupMap.values());
+
+    // Sort iterations chronologically within each group (oldest to newest)
+    groups.forEach((grp) => {
+      grp.iterations.sort((a, b) => {
+        const tA = a.created_at ? new Date(a.created_at).getTime() : 0;
+        const tB = b.created_at ? new Date(b.created_at).getTime() : 0;
+        return tA - tB;
+      });
+
+      let maxTime = 0;
+      grp.iterations.forEach((it) => {
+        const t = it.created_at ? new Date(it.created_at).getTime() : 0;
+        if (t > maxTime) maxTime = t;
+      });
+      grp.latestCreatedAt = maxTime;
+    });
+
+    // Sort groups so the most recently active prompt thread is on top
+    groups.sort((a, b) => b.latestCreatedAt - a.latestCreatedAt);
+
+    return groups;
+  }, [generations, findRoot]);
+
+  const [expandedGroupIds, setExpandedGroupIds] = useState<Set<string>>(new Set());
+
+  // Auto-expand the active generation's prompt group whenever it changes
+  useEffect(() => {
+    if (activeGenerationId) {
+      const activeGen = genMap.get(activeGenerationId);
+      if (activeGen) {
+        const root = findRoot(activeGen);
+        setExpandedGroupIds((prev) => {
+          if (prev.has(root.generation_id)) return prev;
+          const next = new Set(prev);
+          next.add(root.generation_id);
+          return next;
+        });
+      }
+    } else if (promptGroups.length > 0) {
+      setExpandedGroupIds((prev) => {
+        if (prev.size > 0) return prev;
+        return new Set([promptGroups[0].rootId]);
+      });
+    }
+  }, [activeGenerationId, genMap, findRoot, promptGroups]);
+
+  const toggleGroupExpand = (groupId: string) => {
+    setExpandedGroupIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(groupId)) {
+        next.delete(groupId);
+      } else {
+        next.add(groupId);
+      }
+      return next;
+    });
+  };
+
+  const filteredGroups = useMemo(() => {
     const q = historyQuery.trim().toLowerCase();
-    if (!q) return true;
-    const hay = `${gen.raw_brief_text || ""} ${gen.structured_brief?.category || ""} ${gen.structured_brief?.color || ""} ${gen.structured_brief?.fabric || ""}`.toLowerCase();
-    return hay.includes(q);
-  });
+    if (!q) return promptGroups;
+
+    return promptGroups
+      .map((grp) => {
+        const rootMatch = `${grp.rootPrompt} ${grp.category} ${grp.fabric || ""} ${grp.color || ""}`
+          .toLowerCase()
+          .includes(q);
+
+        if (rootMatch) {
+          return grp;
+        }
+
+        const matchingIterations = grp.iterations.filter((it) => {
+          const text = `${it.raw_brief_text || ""} ${it.structured_brief?.user_description || ""} ${it.structured_brief?.category || ""}`.toLowerCase();
+          return text.includes(q);
+        });
+
+        if (matchingIterations.length > 0) {
+          return {
+            ...grp,
+            iterations: matchingIterations,
+          };
+        }
+        return null;
+      })
+      .filter((g): g is PromptGroup => g !== null);
+  }, [promptGroups, historyQuery]);
 
   const activeVibe =
     STUDIO_VIBES.find((v) => v.id === user?.studio_vibe) || STUDIO_VIBES[0];
 
   const navItems = [
     { href: "/dashboard", label: "Design Studio", icon: Wand2 },
+    { href: "/dashboard/saved", label: "Best Results", icon: Star },
     { href: "/dashboard/boards", label: "My Moodboards", icon: Bookmark },
   ];
 
   const isColabReady = health?.inference_mode === "colab_remote";
   const isLocalDiffusers = health?.inference_mode === "local_diffusers";
-  const isEngineLive = isColabReady || isLocalDiffusers;
+  const isEngineLive = isColabReady;
 
   const engineLabel = !backendReachable
     ? "Offline"
     : lastAuthBlocked
       ? "Auth Needed"
       : isEngineLive
-        ? "Studio Engine · Ready"
-        : "Studio Engine";
+        ? "Colab GPU · Active"
+        : "Connect Colab GPU";
 
   const collapsedSidebarContent = (
     <div className="flex h-full flex-col justify-between py-4 px-2 items-center bg-luxury-sidebar border-r border-atelier-border-subtle">
@@ -166,6 +326,18 @@ export const StudioShell: React.FC<StudioShellProps> = ({
             title="Design Studio"
           >
             <Wand2 className="h-3.5 w-3.5" />
+          </Link>
+          <Link
+            href="/dashboard/saved"
+            className={cn(
+              "flex h-8 w-8 items-center justify-center rounded-xl transition-colors",
+              pathname.startsWith("/dashboard/saved")
+                ? "bg-luxury-burgundy text-white shadow-hairline"
+                : "text-luxury-cocoa hover:bg-luxury-ivory"
+            )}
+            title="Best Results"
+          >
+            <Star className="h-3.5 w-3.5" />
           </Link>
           <Link
             href="/dashboard/boards"
@@ -321,8 +493,8 @@ export const StudioShell: React.FC<StudioShellProps> = ({
               <History className="h-3 w-3" />
               History
             </span>
-            <span className="text-[10px] text-luxury-cocoa">
-              {generations.length}
+            <span className="text-[10px] text-luxury-cocoa font-medium">
+              {promptGroups.length} {promptGroups.length === 1 ? "prompt" : "prompts"} · {generations.length} {generations.length === 1 ? "look" : "looks"}
             </span>
           </div>
 
@@ -333,119 +505,298 @@ export const StudioShell: React.FC<StudioShellProps> = ({
                 type="text"
                 value={historyQuery}
                 onChange={(e) => setHistoryQuery(e.target.value)}
-                placeholder="Search looks..."
+                placeholder="Search prompt history..."
                 className="w-full rounded-xl border border-atelier-border bg-luxury-card/85 pl-7 pr-2.5 py-1.5 text-[11px] text-luxury-espresso placeholder:text-luxury-cocoa/65 focus:outline-none focus:border-luxury-burgundy"
               />
             </div>
           )}
 
-          <div className="flex-1 overflow-y-auto space-y-1 pr-0.5">
+          <div className="flex-1 overflow-y-auto space-y-2 pr-0.5 custom-scrollbar">
             {generations.length === 0 ? (
               <p className="px-2 py-4 text-[11px] text-luxury-cocoa/85 leading-relaxed">
                 Generated looks and step refinements will appear here.
               </p>
-            ) : filteredGenerations.length === 0 ? (
+            ) : filteredGroups.length === 0 ? (
               <p className="px-2 py-4 text-[11px] text-luxury-cocoa/85 leading-relaxed">
-                No matching briefs.
+                No matching prompts found.
               </p>
             ) : (
-              filteredGenerations.map((gen) => {
-                const isSelected = gen.generation_id === activeGenerationId;
-                const isConfirming = confirmDeleteId === gen.generation_id;
-                const fullPrompt = gen.raw_brief_text || gen.structured_brief?.user_description || "Outfit Brief";
-                const displayTitle = fullPrompt.toLowerCase().startsWith("inpaint:")
-                  ? `Refined: ${fullPrompt.replace(/^inpaint:\s*/i, "")}`
-                  : fullPrompt;
-                const categoryLabel = gen.structured_brief?.category || "Design";
-                const fabricLabel = gen.structured_brief?.fabric ? ` · ${gen.structured_brief.fabric}` : "";
+              filteredGroups.map((grp) => {
+                const isExpanded = expandedGroupIds.has(grp.rootId) || Boolean(historyQuery.trim());
+                const isGroupActive = grp.iterations.some((it) => it.generation_id === activeGenerationId);
+                const hasMultipleIterations = grp.iterations.length > 1;
+                const savedStepCount = grp.iterations.filter((it) =>
+                  it.concepts.some((c) => savedConceptIds?.has(c.concept_image_id))
+                ).length;
+                const totalIterations = grp.iterations.length;
+                const allSaved = savedStepCount === totalIterations && totalIterations > 0;
+
                 return (
                   <div
-                    key={gen.generation_id}
+                    key={grp.rootId}
                     className={cn(
-                      "group relative flex items-center justify-between gap-2 rounded-xl px-2.5 py-2.5 text-left transition-all duration-150",
-                      isSelected
-                        ? "bg-luxury-burgundy-soft/90 text-luxury-espresso border-l-4 border-l-luxury-burgundy border-y border-r border-luxury-burgundy/25 shadow-hairline"
-                        : "hover:bg-luxury-ivory text-luxury-cocoa hover:text-luxury-espresso hover:shadow-hairline"
+                      "rounded-xl border transition-all duration-150 overflow-hidden",
+                      isGroupActive
+                        ? "border-luxury-burgundy/40 bg-luxury-card/90 shadow-hairline"
+                        : "border-atelier-border/80 bg-luxury-card/45 hover:bg-luxury-card/75"
                     )}
                   >
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setConfirmDeleteId(null);
-                        onSelectGeneration?.(gen);
-                        setMobileMenuOpen(false);
-                      }}
-                      title={`Full Prompt:\n"${fullPrompt}"\n\nCategory: ${categoryLabel}${fabricLabel}`}
-                      className="min-w-0 flex-1 text-left focus:outline-none"
+                    {/* Prompt Header */}
+                    <div
+                      className={cn(
+                        "flex items-start gap-1.5 p-2 cursor-pointer transition-colors select-none",
+                        isGroupActive ? "bg-luxury-burgundy-soft/40" : "hover:bg-luxury-ivory/60"
+                      )}
+                      onClick={() => toggleGroupExpand(grp.rootId)}
                     >
-                      <div className="flex items-center gap-1.5">
-                        {isSelected && (
-                          <span className="h-1.5 w-1.5 rounded-full bg-luxury-burgundy shrink-0 animate-pulse" />
-                        )}
-                        {gen.sketch_url && (
-                          <span title="Includes Sketch ControlNet">
-                            <PenTool className="h-2.5 w-2.5 shrink-0 text-luxury-burgundy" />
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          toggleGroupExpand(grp.rootId);
+                        }}
+                        className="p-0.5 mt-0.5 rounded text-luxury-cocoa hover:text-luxury-espresso shrink-0 transition-transform duration-200"
+                        title={isExpanded ? "Collapse lineage" : "Expand iterations"}
+                      >
+                        <ChevronRight
+                          className={cn(
+                            "h-3.5 w-3.5 transition-transform duration-200",
+                            isExpanded && "rotate-90 text-luxury-burgundy"
+                          )}
+                        />
+                      </button>
+
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-1.5 mb-1">
+                          {isGroupActive && (
+                            <span className="h-1.5 w-1.5 rounded-full bg-luxury-burgundy shrink-0 animate-pulse" />
+                          )}
+                          <span className="text-[9px] font-semibold uppercase tracking-wider px-1.5 py-0.5 rounded-full bg-luxury-burgundy/15 text-luxury-burgundy shrink-0">
+                            {grp.category}
                           </span>
-                        )}
-                        <p className={cn(
-                          "truncate text-xs font-medium",
-                          isSelected ? "text-luxury-espresso font-semibold" : "text-luxury-espresso group-hover:text-luxury-burgundy"
-                        )}>
-                          {displayTitle}
+                          {grp.fabric && (
+                            <span className="text-[9px] text-luxury-cocoa truncate max-w-[80px]">
+                              {grp.fabric}
+                            </span>
+                          )}
+                          {savedStepCount > 0 ? (
+                            <span className="text-[9px] font-semibold text-amber-600 bg-amber-500/10 px-1.5 py-0.5 rounded-full font-mono shrink-0 ml-auto flex items-center gap-0.5">
+                              <Star className="h-2.5 w-2.5 fill-amber-400 text-amber-500" />
+                              <span>{savedStepCount}/{totalIterations} saved</span>
+                            </span>
+                          ) : (
+                            <span className="text-[10px] text-luxury-cocoa font-mono shrink-0 ml-auto">
+                              {grp.iterations.length}{" "}
+                              {grp.iterations.length === 1 ? "look" : "iterations"}
+                            </span>
+                          )}
+                          {onToggleSaveChain && (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onToggleSaveChain(grp.rootId);
+                              }}
+                              className="p-0.5 rounded hover:bg-luxury-ivory text-luxury-cocoa hover:text-amber-500 transition-colors shrink-0 ml-0.5"
+                              title={
+                                allSaved
+                                  ? "All steps saved in prompt (click to unstar all)"
+                                  : savedStepCount > 0
+                                  ? `${savedStepCount} of ${totalIterations} steps saved (click to save all)`
+                                  : "Save all steps under this prompt to Best Results"
+                              }
+                            >
+                              <Star
+                                className={cn(
+                                  "h-3 w-3 transition-colors",
+                                  allSaved
+                                    ? "fill-amber-400 text-amber-500"
+                                    : savedStepCount > 0
+                                    ? "fill-amber-400/40 text-amber-500"
+                                    : "text-luxury-cocoa/50 hover:text-amber-500"
+                                )}
+                              />
+                            </button>
+                          )}
+                        </div>
+
+                        <p
+                          className={cn(
+                            "text-xs line-clamp-2 leading-snug font-medium",
+                            isGroupActive ? "text-luxury-espresso font-semibold" : "text-luxury-espresso/90"
+                          )}
+                          title={grp.rootPrompt}
+                        >
+                          {grp.rootPrompt.replace(/^inpaint:\s*/i, "")}
                         </p>
                       </div>
-                      <p className="truncate text-[10px] text-luxury-cocoa mt-0.5 flex items-center gap-1">
-                        <span>{categoryLabel}{fabricLabel}</span>
-                        <span>·</span>
-                        <span className="font-medium text-luxury-espresso/80">
-                          {gen.concepts.length} {gen.concepts.length === 1 ? "look" : "looks"}
-                        </span>
-                      </p>
-                    </button>
+                    </div>
 
-                    {onDeleteGeneration &&
-                      (isConfirming ? (
-                        <div className="flex items-center gap-0.5 shrink-0">
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              setConfirmDeleteId(null);
-                              onDeleteGeneration(gen.generation_id);
-                            }}
-                            className="rounded-full p-1 text-luxury-card bg-luxury-burgundy hover:opacity-90"
-                            aria-label="Confirm remove session"
-                            title="Confirm delete"
-                          >
-                            <Check className="h-3 w-3" />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              setConfirmDeleteId(null);
-                            }}
-                            className="rounded-full p-1 text-luxury-cocoa hover:text-luxury-espresso"
-                            aria-label="Cancel remove session"
-                            title="Cancel"
-                          >
-                            <X className="h-3 w-3" />
-                          </button>
+                    {/* Iterations Tree (Nested Regenerations) */}
+                    {isExpanded && (
+                      <div className="px-2 pb-2 pt-1 border-t border-atelier-border-subtle/70 bg-luxury-ivory/30">
+                        <div className="relative ml-2 pl-3 border-l border-luxury-burgundy/25 space-y-1.5 pt-1">
+                          {grp.iterations.map((gen, idx) => {
+                            const isSelected = gen.generation_id === activeGenerationId;
+                            const isConfirming = confirmDeleteId === gen.generation_id;
+                            const isRoot = idx === 0;
+                            const rawPrompt = gen.raw_brief_text || gen.structured_brief?.user_description || "";
+                            const cleanPrompt = rawPrompt.replace(/^inpaint:\s*/i, "").trim();
+                            const stepTitle = isRoot ? (cleanPrompt || "Initial Silhouette") : (cleanPrompt || `Alteration #${idx}`);
+                            const opType = (gen.operation_type || "").toLowerCase();
+                            const opBadge = isRoot
+                              ? "Original"
+                              : opType === "inpaint"
+                              ? "Alteration"
+                              : opType === "variation"
+                              ? "Variation"
+                              : "Regen";
+
+                            return (
+                              <div
+                                key={gen.generation_id}
+                                className={cn(
+                                  "group relative flex items-center justify-between gap-1.5 rounded-lg px-2 py-1.5 text-left transition-all duration-150",
+                                  isSelected
+                                    ? "bg-luxury-burgundy-soft text-luxury-espresso border border-luxury-burgundy/30 shadow-hairline font-semibold"
+                                    : "hover:bg-luxury-card/90 text-luxury-cocoa hover:text-luxury-espresso"
+                                )}
+                              >
+                                {/* Bullet on the timeline */}
+                                <span
+                                  className={cn(
+                                    "absolute -left-[17px] top-1/2 -translate-y-1/2 h-2 w-2 rounded-full border border-luxury-burgundy/40",
+                                    isSelected ? "bg-luxury-burgundy" : "bg-luxury-card"
+                                  )}
+                                />
+
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setConfirmDeleteId(null);
+                                    onSelectGeneration?.(gen);
+                                    setMobileMenuOpen(false);
+                                  }}
+                                  title={`Step ${idx + 1}: ${stepTitle}\n(${gen.concepts.length} concepts)`}
+                                  className="min-w-0 flex-1 text-left focus:outline-none"
+                                >
+                                  <div className="flex items-center gap-1.5">
+                                    <span className="text-[9px] font-mono px-1 py-0.5 rounded bg-luxury-card/80 border border-atelier-border/80 text-luxury-cocoa shrink-0">
+                                      {String(idx + 1).padStart(2, "0")}
+                                    </span>
+                                    {gen.sketch_url && (
+                                      <PenTool className="h-2.5 w-2.5 shrink-0 text-luxury-burgundy" />
+                                    )}
+                                    <p
+                                      className={cn(
+                                        "truncate text-[11px] leading-tight",
+                                        isSelected
+                                          ? "text-luxury-espresso font-semibold"
+                                          : "text-luxury-espresso/85 group-hover:text-luxury-burgundy"
+                                      )}
+                                    >
+                                      {stepTitle}
+                                    </p>
+                                  </div>
+                                  <div className="flex items-center gap-1.5 mt-0.5 pl-6 text-[9px] text-luxury-cocoa">
+                                    <span className="uppercase tracking-wider text-[8px] font-medium text-luxury-burgundy/90">
+                                      {opBadge}
+                                    </span>
+                                    <span>·</span>
+                                    <span>
+                                      {gen.concepts.length} {gen.concepts.length === 1 ? "look" : "looks"}
+                                    </span>
+                                  </div>
+                                </button>
+
+                                {onToggleSaveConcept && gen.concepts[0] && (
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      onToggleSaveConcept(
+                                        gen.concepts[0].concept_image_id,
+                                        gen.generation_id
+                                      );
+                                    }}
+                                    className={cn(
+                                      "p-1 rounded-md transition-all shrink-0",
+                                      gen.concepts.some((c) =>
+                                        savedConceptIds?.has(c.concept_image_id)
+                                      )
+                                        ? "text-amber-500 hover:text-amber-600 opacity-100"
+                                        : "opacity-0 group-hover:opacity-100 text-luxury-cocoa/50 hover:text-amber-500"
+                                    )}
+                                    title={
+                                      gen.concepts.some((c) =>
+                                        savedConceptIds?.has(c.concept_image_id)
+                                      )
+                                        ? "Step saved under this prompt (click to unstar)"
+                                        : "Save this step under this prompt"
+                                    }
+                                  >
+                                    <Star
+                                      className={cn(
+                                        "h-3 w-3",
+                                        gen.concepts.some((c) =>
+                                          savedConceptIds?.has(c.concept_image_id)
+                                        )
+                                          ? "fill-amber-400 text-amber-500"
+                                          : "text-luxury-cocoa/60 hover:text-amber-500"
+                                      )}
+                                    />
+                                  </button>
+                                )}
+
+                                {onDeleteGeneration &&
+                                  (isConfirming ? (
+                                    <div className="flex items-center gap-0.5 shrink-0">
+                                      <button
+                                        type="button"
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          setConfirmDeleteId(null);
+                                          onDeleteGeneration(gen.generation_id);
+                                        }}
+                                        className="rounded-full p-1 text-luxury-card bg-luxury-burgundy hover:opacity-90"
+                                        aria-label="Confirm remove look"
+                                        title="Confirm delete"
+                                      >
+                                        <Check className="h-2.5 w-2.5" />
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          setConfirmDeleteId(null);
+                                        }}
+                                        className="rounded-full p-1 text-luxury-cocoa hover:text-luxury-espresso"
+                                        aria-label="Cancel"
+                                        title="Cancel"
+                                      >
+                                        <X className="h-2.5 w-2.5" />
+                                      </button>
+                                    </div>
+                                  ) : (
+                                    <button
+                                      type="button"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        setConfirmDeleteId(gen.generation_id);
+                                      }}
+                                      className="opacity-0 group-hover:opacity-100 rounded-full p-1 text-luxury-cocoa hover:text-luxury-burgundy transition-opacity shrink-0"
+                                      aria-label="Remove iteration"
+                                      title="Delete iteration"
+                                    >
+                                      <Trash2 className="h-2.5 w-2.5" />
+                                    </button>
+                                  ))}
+                              </div>
+                            );
+                          })}
                         </div>
-                      ) : (
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            setConfirmDeleteId(gen.generation_id);
-                          }}
-                          className="opacity-0 group-hover:opacity-100 rounded-full p-1 text-luxury-cocoa hover:text-luxury-burgundy transition-opacity"
-                          aria-label="Remove session"
-                          title="Delete generation"
-                        >
-                          <Trash2 className="h-3 w-3" />
-                        </button>
-                      ))}
+                      </div>
+                    )}
                   </div>
                 );
               })
@@ -617,7 +968,7 @@ export const StudioShell: React.FC<StudioShellProps> = ({
                 <button
                   type="button"
                   onClick={() => {
-                    if (backendReachable && !isColabReady && !isLocalDiffusers && onOpenColabConnect) {
+                    if (backendReachable && !isColabReady && onOpenColabConnect) {
                       onOpenColabConnect();
                     } else {
                       setStatusPopoverOpen((v) => !v);
